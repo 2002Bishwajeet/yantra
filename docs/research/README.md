@@ -38,6 +38,7 @@ is a broken build rather than a reader's problem.
 | R21 | T3 Code with T3 Connect, its phone apps and its background service, against Yantra feature by feature — where T3 Code is ahead and where Yantra can be better | Y-445 (no ADR yet) | [21-t3code-and-yantra.md](21-t3code-and-yantra.md) |
 | R22 | claude-mem as a shared memory across machines — on 2026-10-19 it could not be self-hosted as one shared worker; since 2026-11-20 its server runtime runs on yantra-box with no cmem.ai login (§10) | Y-518, Y-821 (no ADR yet) | [22-claude-mem-shared-memory.md](22-claude-mem-shared-memory.md) |
 | R23 | How Coolify, Portainer, Proxmox VE, Home Assistant, Tailscale, Vercel and T3 Code answer five questions (first run, own host, machine page, vocabulary, empty state), and the changes that follow for the Machines, Fleet, setup and Access screens | Y-577 (no ADR) | [23-fleet-dashboards.md](23-fleet-dashboards.md) |
+| R27 | Tailscale guest invite links: the device-invites API, its credential, `whois` for a shared-in node, the 443-only policy, Funnel, and what the friend needs | [ADR-0048](../adr/0048-a-guest-joins-a-live-session-by-link.md), Y-838 | [27-tailscale-guest-invite-links.md](27-tailscale-guest-invite-links.md) |
 
 > **Note on R6.** It was written on day 0 to answer a language question that
 > [ADR-0004](../adr/0004-rust-for-the-daemon.md) settled the same day. What survives is the part that
