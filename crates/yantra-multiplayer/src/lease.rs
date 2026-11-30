@@ -1,6 +1,6 @@
 //! The guest link and the lease
 //! ([ADR-0048](../../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md)
-//! decisions 2, 3 and 5).
+//! decisions 2 to 5).
 //!
 //! **No I/O and no clock**: the daemon holds the store, asks who calls and
 //! passes the time. The store is memory, so a restart ends every lease.
@@ -15,6 +15,8 @@ use crate::room::{self, Thread};
 pub const OPENS_WITHIN: Duration = Duration::from_secs(30 * 60);
 /// A lease with no heartbeat for this time ends (decision 3).
 pub const SILENCE: Duration = Duration::from_secs(5 * 60);
+/// How many leases one thread holds at once (decision 4).
+pub const GUESTS: usize = 5;
 
 /// The hard cap the owner chose at invite time: 1, 4 or 8 hours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +52,9 @@ pub enum Refused {
     /// No such code, a code that was opened, or one older than [`OPENS_WITHIN`].
     #[error("the guest link is not open")]
     Link,
+    /// The link's thread holds [`GUESTS`] leases. The link stays open.
+    #[error("the session holds {GUESTS} guests already")]
+    Full,
     #[error("no guest lease is live")]
     NoLease,
     /// A live lease that another identity holds, by its id.
@@ -137,7 +142,8 @@ impl Leases {
     }
 
     /// Spends `code` and binds its lease to `guest`. The answer is the lease
-    /// and its token, which only that guest's cookie holds.
+    /// and its token, which only that guest's cookie holds. A thread with
+    /// [`GUESTS`] leases refuses and spends nothing.
     pub fn open(
         &mut self,
         code: &str,
@@ -145,6 +151,11 @@ impl Leases {
         now: Instant,
     ) -> Result<(String, Lease), Refused> {
         self.sweep(now);
+        let thread = &self.invites.get(code).ok_or(Refused::Link)?.thread;
+        let seated = |lease: &&Lease| lease.thread == *thread;
+        if self.leases.values().filter(seated).count() >= GUESTS {
+            return Err(Refused::Full);
+        }
         let invite = self.invites.remove(code).ok_or(Refused::Link)?;
         let lease = Lease {
             id: invite.id,
@@ -224,6 +235,26 @@ mod tests {
 
     fn invited(leases: &mut Leases, cap: Cap, now: Instant) -> Invited {
         leases.invite(thread(), cap, now).expect("entropy")
+    }
+
+    fn guest(n: u64) -> Identity {
+        Identity {
+            node: format!("nGUEST{n}"),
+            user: 10 + n,
+        }
+    }
+
+    /// [`GUESTS`] identities each hold a lease on [`thread`] from `now`, and
+    /// one more link waits. The answer is the tokens and that link.
+    fn full(leases: &mut Leases, now: Instant) -> (Vec<String>, Invited) {
+        let tokens = (0..GUESTS as u64)
+            .map(|n| {
+                let link = invited(leases, hour(), now);
+                let (token, _) = leases.open(&link.code, guest(n), now).expect("a seat");
+                token
+            })
+            .collect();
+        (tokens, invited(leases, hour(), now))
     }
 
     /// A lease that [`friend`] opened at `now`, as (id, token).
@@ -411,5 +442,85 @@ mod tests {
         let mut after = Leases::default();
         assert_eq!(after.admit(&token, &friend(), now), Err(Refused::NoLease));
         assert!(!after.end(&id, now));
+    }
+
+    #[test]
+    fn a_thread_holds_5_guests_and_the_sixth_link_stays_open() {
+        let mut leases = Leases::default();
+        let now = Instant::now();
+        let (tokens, sixth) = full(&mut leases, now);
+        assert_eq!(tokens.len(), 5);
+
+        for _ in 0..2 {
+            assert_eq!(
+                leases.open(&sixth.code, guest(5), now),
+                Err(Refused::Full),
+                "a refused open spends no code"
+            );
+        }
+        for (n, token) in tokens.iter().enumerate() {
+            assert!(leases.admit(token, &guest(n as u64), now).is_ok(), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_lease_on_another_thread_takes_no_seat() {
+        let mut leases = Leases::default();
+        let now = Instant::now();
+        let other = Thread {
+            workspace: "web".to_owned(),
+            thread: "b".to_owned(),
+        };
+        for n in 0..GUESTS as u64 {
+            let link = leases.invite(other.clone(), hour(), now).expect("entropy");
+            leases.open(&link.code, guest(n), now).expect("a seat");
+        }
+
+        let link = invited(&mut leases, hour(), now);
+        let (_, lease) = leases.open(&link.code, friend(), now).expect("its own 5");
+        assert_eq!(lease.thread, thread());
+        let link = leases.invite(other, hour(), now).expect("entropy");
+        assert_eq!(leases.open(&link.code, friend(), now), Err(Refused::Full));
+    }
+
+    #[test]
+    fn the_sixth_link_opens_once_a_guest_is_ended_or_silent() {
+        let mut leases = Leases::default();
+        let now = Instant::now();
+        let (_, sixth) = full(&mut leases, now);
+        let first = leases.leases.values().next().expect("a lease").id.clone();
+        assert!(leases.end(&first, now));
+        assert!(leases.open(&sixth.code, guest(5), now).is_ok(), "after End");
+
+        let mut leases = Leases::default();
+        let (tokens, sixth) = full(&mut leases, now);
+        let at = now + SILENCE - SECOND;
+        for (n, token) in tokens.iter().enumerate().skip(1) {
+            assert_eq!(leases.beat(token, &guest(n as u64), at), Ok(()));
+        }
+        assert_eq!(leases.open(&sixth.code, guest(5), at), Err(Refused::Full));
+        let at = now + SILENCE;
+        assert!(
+            leases.open(&sixth.code, guest(5), at).is_ok(),
+            "the first guest was silent for 5 minutes"
+        );
+    }
+
+    #[test]
+    fn a_link_that_a_full_thread_refused_still_dies_at_30_minutes() {
+        let mut leases = Leases::default();
+        let now = Instant::now();
+        let (tokens, sixth) = full(&mut leases, now);
+        assert_eq!(leases.open(&sixth.code, guest(5), now), Err(Refused::Full));
+
+        let mut at = now;
+        while at + 4 * MINUTE < now + OPENS_WITHIN {
+            at += 4 * MINUTE;
+            for (n, token) in tokens.iter().enumerate() {
+                assert_eq!(leases.beat(token, &guest(n as u64), at), Ok(()));
+            }
+        }
+        let at = now + OPENS_WITHIN;
+        assert_eq!(leases.open(&sixth.code, guest(5), at), Err(Refused::Link));
     }
 }
