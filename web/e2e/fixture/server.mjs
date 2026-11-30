@@ -1,7 +1,7 @@
 // Enough of yantrad for the browser to run against: every `/api` route the
 // dashboard calls, answered from contract.gen.ts's fixtures under a scenario
-// overlay, both terminal sockets and the chat socket. Nothing here is the daemon's logic —
-// writes mutate an in-memory copy so the next read agrees with them.
+// overlay, both terminal sockets, the chat socket and the guest's routes and socket. Nothing
+// here is the daemon's logic — writes mutate an in-memory copy so the next read agrees with them.
 //
 //   node e2e/fixture/server.mjs            FIXTURE_PORT=7790 FIXTURE_SCENARIO=busy
 //
@@ -987,7 +987,37 @@ const routes = [
     },
   ],
   ['POST', /^\/api\/heartbeat$/, () => [204]],
+  // Y-842 (ADR-0048): the guest's routes. One code opens once, one names a full session, and
+  // the lease is on the scenario copy, because the fixture checks no cookie.
+  [
+    'POST',
+    /^\/api\/guest\/join$/,
+    (s, _, sent) => {
+      if (sent.code === GUEST_FULL_CODE) return [403, GUEST_FULL]
+      if (sent.code !== contract.guestJoin.code || s.guestOpened) return [403, NO_GUEST_LINK]
+      s.guestOpened = s.guestLease = true
+      return [204]
+    },
+  ],
+  ['GET', /^\/api\/guest\/visit$/, (s) => (s.guestLease ? [200, contract.guestVisit] : [403, NO_GUEST_LEASE])],
+  ['POST', /^\/api\/guest\/heartbeat$/, (s) => (s.guestLease ? [204] : [403, NO_GUEST_LEASE])],
+  // The owner's End: the lease goes, and the daemon closes the guest's socket with a close frame.
+  [
+    'POST',
+    /^\/api\/fixture\/guest-end$/,
+    (s) => {
+      s.guestLease = false
+      for (const one of s.guestSockets ?? []) one.close()
+      return [204]
+    },
+  ],
 ]
+
+// guest.rs's refusals, word for word.
+const GUEST_FULL_CODE = 'f'.repeat(32)
+const NO_GUEST_LINK = 'this guest link is not open: ask the owner for a new one'
+const GUEST_FULL = 'five guests already watch this session: ask the owner to end a visit'
+const NO_GUEST_LEASE = 'no guest visit is live for this device: ask the owner for a new link'
 
 /** Under `flaky`, the first time a target is asked for it fails; the record
  *  of who has already paid is per state copy. */
@@ -1410,10 +1440,41 @@ function converse(state, request, socket, head, name, thread, after, home = fals
   })
 }
 
+/** guest.rs's socket (Y-842): the lease's thread, replayed as far as the permission request,
+ *  which only the owner answers. It answers a ping and takes no other frame, as chat.rs's
+ *  `Watcher` does, and a socket with no lease is refused before the upgrade. */
+function watch(state, request, socket, head) {
+  if (!state.guestLease) {
+    socket.end(`HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n${NO_GUEST_LEASE}`)
+    return
+  }
+  const delta = ([streamKind, text], itemId) => ({ threadId: THREAD, type: 'content.delta', payload: { streamKind, delta: text, itemId } })
+  const turn = contract.chatEvents.filter((one) => one.type !== 'thread.started')
+  const asked = turn.findIndex((one) => one.type === 'request.opened') + 1
+  sockets.handleUpgrade(request, socket, head, (ws) => {
+    const say = (frame) => ws.send(JSON.stringify(frame), { binary: false })
+    const open = (state.guestSockets ??= new Set())
+    open.add(ws)
+    ws.on('close', () => open.delete(ws))
+    say({ threadId: THREAD, type: 'thread.started', payload: { thread: THREAD, harness: 'claude' } })
+    HISTORY.forEach((one, index) => say(delta(one, `history:${index}`)))
+    say(delta(['user_text', 'Run the core tests'], 'user:G1:1'))
+    turn.slice(0, asked).forEach((one, index) => say({ ...one, threadId: THREAD, cursor: `G1:${index + 1}:0` }))
+    say({ type: 'queue', threadId: THREAD, texts: [] })
+    ws.on('message', (data, binary) => {
+      if (!binary && data.toString() === '{"type":"ping"}') say({ type: 'pong' })
+    })
+  })
+}
+
 server.on('upgrade', (request, socket, head) => {
   const { state, url } = select(request)
   if (state.down) {
     socket.end('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n')
+    return
+  }
+  if (url.pathname === '/api/guest/chat') {
+    watch(state, request, socket, head)
     return
   }
   const workspace = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/terminal$/)
