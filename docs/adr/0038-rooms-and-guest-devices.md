@@ -148,3 +148,9 @@ they leave the research preview. A room that survives a restart.
 > **What changed upstream of the reasoning:** this ADR predates both the room's home workspace
 > (ADR-0039) and the agent token bound to one workspace (ADR-0044). Once a caller has a workspace,
 > a room without one is a path out of it.
+
+> **ADR-0038, decisions 6 and 8, 2026-11-30 (Y-838):** a guest no longer knocks or gets a grant file.
+> The owner asked for a guest link and for access that ends when the friend leaves. Tailscale shares
+> do not expire on their own ([R27](../research/27-tailscale-guest-invite-links.md)), so a file that
+> lasts until revoked does not fit. [ADR-0048](0048-a-guest-joins-a-live-session-by-link.md) gives a
+> guest a lease in memory from a single-use link. Owner routes and identity labels are unchanged.

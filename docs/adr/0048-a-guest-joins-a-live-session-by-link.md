@@ -1,7 +1,7 @@
 # ADR-0048 — A guest joins a live session by link
 
 - **Date:** 2026-11-30
-- **Status:** Proposed ([Y-838](../../tracker.md)).
+- **Status:** Accepted 2026-11-30 by the owner ([Y-838](../../tracker.md), PR #912).
 - **Amends:** [ADR-0038](0038-rooms-and-guest-devices.md) decisions 6 and 8 (a lease replaces the
   knock and the grant file for a guest). [ADR-0039](0039-a-room-is-a-shared-project.md) decision 5
   (a guest page shows a session, not only a room). [ADR-0044](0044-a-write-needs-the-owners-passkey.md)
