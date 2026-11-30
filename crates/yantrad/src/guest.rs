@@ -138,6 +138,7 @@ pub(crate) async fn admitted<I: Inventory>(
 }
 
 #[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 struct Invite {
     hours: u64,
 }
@@ -228,6 +229,7 @@ async fn end<I: Inventory + Clone + Send + Sync + 'static>(
 }
 
 #[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 struct Join {
     code: String,
 }
@@ -266,4 +268,33 @@ async fn heartbeat<I: Inventory + Clone + Send + Sync + 'static>(
         .beat(token, &guest, now())
         .map_err(|error| no_lease(&error, &guest))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The invite's answer and the two bodies the browser writes, for the check
+/// in [`crate::contract`].
+#[cfg(test)]
+pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> {
+    vec![
+        (
+            "guestInvite",
+            "GuestInvite",
+            serde_json::json!(Invite { hours: 4 }),
+        ),
+        (
+            "guestInvited",
+            "GuestInvited",
+            serde_json::json!(Invited {
+                id: "0123456789abcdef0123456789abcdef".to_owned(),
+                url: "https://hub.example.ts.net:8443/join/fedcba9876543210fedcba9876543210"
+                    .to_owned(),
+            }),
+        ),
+        (
+            "guestJoin",
+            "GuestJoin",
+            serde_json::json!(Join {
+                code: "fedcba9876543210fedcba9876543210".to_owned(),
+            }),
+        ),
+    ]
 }

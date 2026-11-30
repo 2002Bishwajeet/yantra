@@ -24,6 +24,9 @@ import type {
   Connection,
   Device,
   Event,
+  GuestInvite,
+  GuestInvited,
+  GuestJoin,
   Here,
   HomeOpened,
   Joined,
@@ -731,6 +734,19 @@ export const carried = {
 export const carriedKeys = {
   "yantra.chat.draft.site": "a draft"
 } satisfies Record<string, string>
+
+export const guestInvite = {
+  "hours": 4
+} satisfies GuestInvite
+
+export const guestInvited = {
+  "id": "0123456789abcdef0123456789abcdef",
+  "url": "https://hub.example.ts.net:8443/join/fedcba9876543210fedcba9876543210"
+} satisfies GuestInvited
+
+export const guestJoin = {
+  "code": "fedcba9876543210fedcba9876543210"
+} satisfies GuestJoin
 
 export const here = {
   "machine": "iphone"

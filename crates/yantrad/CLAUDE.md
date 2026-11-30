@@ -1177,6 +1177,9 @@ cookie.
 - **The invite and *End* have no CLI verb yet**, and
   [ADR-0012](../../docs/adr/0012-the-cli-and-the-daemon-are-two-callers-of-one-library.md) asks for
   one. This is an open gap and not a decision, as it is for a chat turn.
+- **The invite's answer and both bodies are in the contract.** `guest::answers()` gives
+  `contract.rs` the `{id, url}` answer and the `{hours}` and `{code}` bodies. `web/src/api.ts` types
+  them as `GuestInvited`, `GuestInvite` and `GuestJoin`. No page reads them yet.
 - The tests are in `main.rs`, over the whole `app` and the real gate, with a paused clock.
 
 ## The dashboard's types are checked against these routes, not trusted to match
@@ -1206,7 +1209,8 @@ types appended at the end of `api.ts` in one block.
 
 **`terminalSize` is the entry travelling the other way** — a shape the *browser* writes and the
 daemon reads (Y-129). `satisfies` checks the same thing about it, which is that the two sides spell
-one message identically; that the daemon then accepts it is `terminal.rs`'s own test.
+one message identically; that the daemon then accepts it is `terminal.rs`'s own test. `guestInvite`
+and `guestJoin` travel the same way since Y-841.
 
 ## TLS is not this crate's job, and the kernel proves the proxy
 

@@ -874,3 +874,16 @@ export type RoomRemoved = { removed: boolean }
 /** `GET /api/push/key` (ADR-0047): the key a browser subscribes to Web Push
  *  with, as URL-safe base64. */
 export type PushKey = { key: string }
+
+/** The body of `POST /api/workspaces/{name}/threads/{thread}/invite`
+ *  ([ADR-0048](../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md)
+ *  decision 2): how long the visit may last. Other hours are a 400. */
+export type GuestInvite = { hours: 1 | 4 | 8 }
+
+/** That route's answer, a 201. `url` is the link the owner sends, and it holds
+ *  the single-use code. `id` is what `DELETE /api/guests/{id}` ends. */
+export type GuestInvited = { id: string; url: string }
+
+/** The body of `POST /api/guest/join`: the code from `/join/<code>`. The
+ *  answer is a 204 with the guest cookie. A `GET` never opens a link. */
+export type GuestJoin = { code: string }
