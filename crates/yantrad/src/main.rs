@@ -38,6 +38,7 @@ mod contract;
 mod dictate;
 mod events;
 mod github;
+mod guest;
 mod heartbeat;
 mod layout;
 mod mcp;
@@ -249,6 +250,7 @@ fn app<I: Inventory + Clone + Send + Sync + 'static>(
                 .merge(terminal::router(authoriser.clone(), fleet.left.clone()))
                 .merge(layout::router(authoriser.clone()))
                 .merge(carry::router(authoriser.clone(), fleet.carry.clone()))
+                .merge(guest::router(authoriser.clone(), fleet.clone()))
                 .merge(mic::router(authoriser.clone()))
                 .merge(dictate::router(authoriser.clone()))
                 .layer(axum::middleware::from_fn_with_state(
@@ -351,7 +353,7 @@ async fn serve<I: Inventory + Clone + Send + Sync + 'static>(inventory: &I) -> R
         }),
         github: github::Grant::from_env(),
         store: Some(store),
-        rooms: rooms(chats.clone(), push.clone()),
+        rooms: rooms(chats.clone(), inventory.clone(), push.clone()),
         chats,
         env,
         push: Some(push),
@@ -502,15 +504,19 @@ fn chats(
 }
 
 /// The rooms, whose pauses go to the installed dashboards and to the relay
-/// when there is one.
-fn rooms(chats: chat::Registry, push: push::Push) -> room::Rooms {
+/// when there is one, and whose guests `inventory` names.
+fn rooms<I: Inventory + Clone + Send + Sync + 'static>(
+    chats: chat::Registry,
+    inventory: I,
+    push: push::Push,
+) -> room::Rooms {
     let dir = yantra_multiplayer::room_file::rooms_dir()
         .inspect_err(|error| tracing::warn!("no room can be defined: {error}"))
         .ok();
     let relay = yantra_core::notify::from_env();
     let (pauses, heard) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(room::tell(Some(push), relay, heard));
-    room::Rooms::new(chats, Some(pauses), dir)
+    room::Rooms::new(chats, inventory, Some(pauses), dir)
 }
 
 /// M7 runs this under a supervisor, and I-27 is a standing reminder about
@@ -1310,6 +1316,450 @@ mod tests {
 
         let (status, body) = start(PHONE).await;
         assert_eq!(status, axum::http::StatusCode::OK, "the phone: {body}");
+    }
+
+    /// [`named_hub`] with thread `a` of `web` in its store, whose guests are
+    /// asked of `inventory`.
+    async fn hosting<I: Inventory + Clone + Send + Sync + 'static>(
+        inventory: I,
+    ) -> heartbeat::Fleet {
+        let (store, _) = store::tests::scratch();
+        store
+            .adopt(vec![store::tests::live("a", None, None)])
+            .await
+            .expect("a row");
+        heartbeat::Fleet {
+            store: Some(store),
+            rooms: room::Rooms::new(chat::Registry::default(), inventory, None, None),
+            ..named_hub()
+        }
+    }
+
+    /// [`gated`] over [`hosting`], which a new call restarts.
+    async fn hosted(passkeys: &passkey::Passkeys) -> Router {
+        app(
+            hosting(tailnet()).await,
+            write::Authoriser::new(tailnet(), &[], Path::new(SOCKET), passkeys.clone()),
+            web::placeholder(),
+        )
+    }
+
+    const INVITE: &str = "/api/workspaces/web/threads/a/invite";
+    const JOIN: &str = "/api/guest/join";
+    const BEAT: &str = "/api/guest/heartbeat";
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+    const NO_LINK: &str = "this guest link is not open";
+    const NO_LEASE: &str = "no guest visit is live";
+
+    fn hex(text: &str) -> bool {
+        text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    /// A link the owner makes with `cookie`, as its lease id and its code.
+    async fn invited(app: &Router, cookie: &str, hours: u64) -> (String, String) {
+        let asked = serde_json::json!({ "hours": hours });
+        let (status, body) = send_from(
+            app,
+            PHONE,
+            "POST",
+            INVITE,
+            &[("cookie", cookie)],
+            Some(asked),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+        let made: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        let id = made["id"].as_str().expect("an id").to_owned();
+        let code = made["url"]
+            .as_str()
+            .and_then(|url| url.strip_prefix(&format!("https://{HUB}:8443/join/")))
+            .expect("a link on the dashboard's origin")
+            .to_owned();
+        assert!(hex(&id) && hex(&code), "{body}");
+        (id, code)
+    }
+
+    async fn join(
+        app: &Router,
+        from: SocketAddr,
+        code: &str,
+    ) -> (axum::http::StatusCode, axum::http::HeaderMap, String) {
+        let asked = serde_json::json!({ "code": code });
+        answered(app, from, "POST", JOIN, &[], Some(asked)).await
+    }
+
+    /// The `Cookie` header of a lease that [`THEIRS`] opens with `code`.
+    async fn joined(app: &Router, code: &str) -> String {
+        let (status, headers, body) = join(app, THEIRS, code).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        let set = headers["set-cookie"].to_str().expect("ascii");
+        set.split(';').next().expect("a pair").to_owned()
+    }
+
+    async fn beat(
+        app: &Router,
+        from: SocketAddr,
+        cookie: &str,
+    ) -> (axum::http::StatusCode, String) {
+        send_from(app, from, "POST", BEAT, &[("cookie", cookie)], None).await
+    }
+
+    /// The owner's page, the hub and a guest who holds a 1 hour lease, as
+    /// (app, the owner's cookie, the lease id, the guest's cookie).
+    async fn visited() -> (Router, String, String, String) {
+        let (passkeys, owner) = signed_in();
+        let app = hosted(&passkeys).await;
+        let (id, code) = invited(&app, &owner, 1).await;
+        let guest = joined(&app, &code).await;
+        (app, owner, id, guest)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_owner_makes_a_guest_link() {
+        let (passkeys, owner) = signed_in();
+        let minted = passkeys.mint_agent("web");
+        let bearer = format!("Bearer {}", minted.token);
+        let app = hosted(&passkeys).await;
+        let hour = || Some(serde_json::json!({ "hours": 1 }));
+
+        for hours in [1, 4, 8] {
+            invited(&app, &owner, hours).await;
+        }
+
+        let (status, body) = send_from(&app, PHONE, "POST", INVITE, &[], hour()).await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED, "{body}");
+        let agent = [("authorization", bearer.as_str())];
+        let (status, body) = send_from(&app, PHONE, "POST", INVITE, &agent, hour()).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+
+        let owner = [("cookie", owner.as_str())];
+        let two = Some(serde_json::json!({ "hours": 2 }));
+        let (status, body) = send_from(&app, PHONE, "POST", INVITE, &owner, two).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        let gone = "/api/workspaces/web/threads/nosuch/invite";
+        let (status, body) = send_from(&app, PHONE, "POST", gone, &owner, hour()).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_opens_a_link_once_and_holds_a_lease() {
+        let (passkeys, owner) = signed_in();
+        let app = hosted(&passkeys).await;
+        let (_, code) = invited(&app, &owner, 4).await;
+
+        let (status, headers, body) = join(&app, THEIRS, &code).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        let set = headers["set-cookie"].to_str().expect("ascii");
+        let mut parts = set.split("; ");
+        let guest = parts.next().expect("a pair");
+        let token = guest
+            .strip_prefix("__Host-yantra_guest=")
+            .expect("its name");
+        assert!(hex(token) && token != code, "{set}");
+        assert_eq!(
+            parts.collect::<Vec<_>>(),
+            [
+                "Secure",
+                "HttpOnly",
+                "SameSite=Strict",
+                "Path=/",
+                "Max-Age=14400"
+            ]
+        );
+
+        let (status, body) = beat(&app, THEIRS, guest).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+
+        for (from, why) in [(THEIRS, "the same node"), (MAC, "another node")] {
+            let (status, _, body) = join(&app, from, &code).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{why}: {body}");
+            assert!(body.starts_with(NO_LINK), "{why}: {body}");
+        }
+        let (status, _, body) = join(&app, THEIRS, "0123456789abcdef0123456789abcdef").await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(body.starts_with(NO_LINK), "a code nobody made: {body}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_link_opens_within_30_minutes_and_not_after() {
+        let (passkeys, owner) = signed_in();
+        let app = hosted(&passkeys).await;
+        let (_, early) = invited(&app, &owner, 1).await;
+        let (_, late) = invited(&app, &owner, 1).await;
+
+        tokio::time::advance(30 * MINUTE - std::time::Duration::from_secs(1)).await;
+        joined(&app, &early).await;
+
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        let (status, _, body) = join(&app, THEIRS, &late).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(body.starts_with(NO_LINK), "{body}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_lease_ends_after_5_minutes_of_silence_and_a_beat_keeps_it() {
+        let (app, _, _, guest) = visited().await;
+
+        for _ in 0..3 {
+            tokio::time::advance(4 * MINUTE).await;
+            let (status, body) = beat(&app, THEIRS, &guest).await;
+            assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        }
+
+        tokio::time::advance(5 * MINUTE).await;
+        let (status, body) = beat(&app, THEIRS, &guest).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(body.starts_with(NO_LEASE), "{body}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_lease_ends_at_its_cap_whatever_the_heartbeat() {
+        let (app, _, _, guest) = visited().await;
+
+        for minute in (4..60).step_by(4) {
+            tokio::time::advance(4 * MINUTE).await;
+            let (status, body) = beat(&app, THEIRS, &guest).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::NO_CONTENT,
+                "{minute}: {body}"
+            );
+        }
+
+        tokio::time::advance(4 * MINUTE).await;
+        let (status, body) = beat(&app, THEIRS, &guest).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::FORBIDDEN,
+            "at 1 hour: {body}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_lease_ends_when_the_owner_ends_it() {
+        let (app, owner, id, guest) = visited().await;
+        let path = format!("/api/guests/{id}");
+
+        for (from, cookie, why) in [(THEIRS, &guest, "the guest"), (PHONE, &guest, "no session")] {
+            let (status, body) =
+                send_from(&app, from, "DELETE", &path, &[("cookie", cookie)], None).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::UNAUTHORIZED,
+                "{why}: {body}"
+            );
+        }
+        let (status, body) = beat(&app, THEIRS, &guest).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+
+        let (status, body) = send(&app, "DELETE", &path, &[("cookie", &owner)]).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        let (status, body) = beat(&app, THEIRS, &guest).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = send(&app, "DELETE", &path, &[("cookie", &owner)]).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_ends_every_guest_lease() {
+        let (passkeys, owner) = signed_in();
+        let app = hosted(&passkeys).await;
+        let (_, code) = invited(&app, &owner, 8).await;
+        let (_, unopened) = invited(&app, &owner, 8).await;
+        let guest = joined(&app, &code).await;
+
+        let restarted = hosted(&passkeys).await;
+
+        let (status, body) = beat(&restarted, THEIRS, &guest).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        let (status, _, body) = join(&restarted, THEIRS, &unopened).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_cookie_from_another_node_or_another_user_is_refused() {
+        let (app, _, _, guest) = visited().await;
+
+        for (from, why) in [(MAC, "another node"), (PHONE, "the owner's phone")] {
+            let (status, body) = beat(&app, from, &guest).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{why}: {body}");
+            assert!(body.starts_with(NO_LEASE), "{why}: {body}");
+        }
+        let (status, body) = beat(&app, THEIRS, "").await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::FORBIDDEN,
+            "no cookie: {body}"
+        );
+
+        let (status, body) = beat(&app, THEIRS, &guest).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::NO_CONTENT,
+            "the guest: {body}"
+        );
+    }
+
+    /// ADR-0048 decision 5: the cookie is not a passkey session.
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_cookie_passes_no_owner_route() {
+        let (app, _, id, guest) = visited().await;
+        let end = format!("/api/guests/{id}");
+
+        for from in [THEIRS, PHONE] {
+            for (method, path) in [
+                ("GET", "/api/workspaces"),
+                ("GET", "/api/rooms"),
+                ("POST", INVITE),
+                ("DELETE", end.as_str()),
+                ("POST", "/api/guest"),
+            ] {
+                let asked = (path == INVITE).then(|| serde_json::json!({ "hours": 1 }));
+                let cookie = [("cookie", guest.as_str())];
+                let (status, body) = send_from(&app, from, method, path, &cookie, asked).await;
+                assert_eq!(
+                    status,
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "{method} {path} from {from}: {body}"
+                );
+            }
+        }
+    }
+
+    /// A link preview is a `GET` from the sender's phone, so it must spend nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_get_of_a_guest_link_is_the_dashboard_and_the_code_still_opens() {
+        let dir = std::env::temp_dir().join("yantra-web-y841");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        std::fs::write(dir.join("index.html"), "<title>Yantra</title>").expect("index");
+        let (passkeys, owner) = signed_in();
+        let app = app(
+            hosting(tailnet()).await,
+            write::Authoriser::new(tailnet(), &[], Path::new(SOCKET), passkeys),
+            dashboard(Some(dir)).expect("a directory with an index"),
+        );
+        let (_, code) = invited(&app, &owner, 1).await;
+
+        for from in [PHONE, THEIRS] {
+            let path = format!("/join/{code}");
+            let (status, body) = send_from(&app, from, "GET", &path, &[], None).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+            assert!(body.contains("Yantra"), "{body}");
+        }
+
+        joined(&app, &code).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_with_no_person_opens_no_guest_link() {
+        let (passkeys, owner) = signed_in();
+        let app = hosted(&passkeys).await;
+        let (_, code) = invited(&app, &owner, 1).await;
+
+        for (from, why) in [(TAGGED, "a tagged node"), (NOBODY, "no peer")] {
+            let (status, headers, body) = join(&app, from, &code).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{why}: {body}");
+            assert!(!headers.contains_key("set-cookie"), "{why}");
+        }
+
+        joined(&app, &code).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_foreign_origin_or_a_read_only_session_opens_no_guest_link() {
+        let (passkeys, owner) = signed_in();
+        let app = hosted(&passkeys).await;
+        let walk = "/api/sessions/read/walk";
+        let (_, body) = send(&app, "POST", walk, &[("cookie", &owner)]).await;
+        let made: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        let reader = format!(
+            "{}={}",
+            passkey::COOKIE,
+            made["token"].as_str().expect("a token")
+        );
+        let (_, code) = invited(&app, &owner, 1).await;
+        let asked = || Some(serde_json::json!({ "code": code }));
+
+        let evil = [("origin", "https://evil.example")];
+        let (status, body) = send_from(&app, THEIRS, "POST", JOIN, &evil, asked()).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.contains("only the dashboard's own page may write"),
+            "{body}"
+        );
+
+        let reader = [("cookie", reader.as_str())];
+        let (status, body) = send_from(&app, PHONE, "POST", JOIN, &reader, asked()).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(body.starts_with(READ_ONLY), "{body}");
+
+        let ours = format!("https://{HUB}:8443");
+        let ours = [("origin", ours.as_str())];
+        let (status, body) = send_from(&app, THEIRS, "POST", JOIN, &ours, asked()).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+    }
+
+    /// Nothing was decided about the caller, so it is no refusal of them.
+    #[tokio::test(start_paused = true)]
+    async fn a_tailnet_that_cannot_answer_is_503_for_a_guest_and_spends_no_code() {
+        #[derive(Clone)]
+        struct Down(std::sync::Arc<std::sync::atomic::AtomicBool>, Fake);
+        impl Inventory for Down {
+            async fn machines(
+                &self,
+            ) -> Result<Vec<yantra_core::inventory::MachineInfo>, yantra_core::inventory::Error>
+            {
+                self.1.machines().await
+            }
+            async fn addresses(&self) -> Result<Vec<IpAddr>, yantra_core::inventory::Error> {
+                self.1.addresses().await
+            }
+            async fn whois(
+                &self,
+                address: IpAddr,
+            ) -> Result<Option<yantra_core::inventory::Caller>, yantra_core::inventory::Error>
+            {
+                if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(yantra_core::inventory::Error::Command {
+                        stderr: "failed to connect to local tailscaled".into(),
+                    });
+                }
+                self.1.whois(address).await
+            }
+            async fn owner(&self) -> Result<u64, yantra_core::inventory::Error> {
+                self.1.owner().await
+            }
+        }
+        let down = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let (passkeys, owner) = signed_in();
+        let app = app(
+            hosting(Down(down.clone(), tailnet())).await,
+            write::Authoriser::new(tailnet(), &[], Path::new(SOCKET), passkeys),
+            web::placeholder(),
+        );
+        let (_, code) = invited(&app, &owner, 1).await;
+        let (_, other) = invited(&app, &owner, 1).await;
+        let guest = joined(&app, &other).await;
+
+        down.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (status, _, body) = join(&app, THEIRS, &code).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{body}"
+        );
+        let (status, body) = beat(&app, THEIRS, &guest).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{body}"
+        );
+
+        down.store(false, std::sync::atomic::Ordering::Relaxed);
+        joined(&app, &code).await;
+        let (status, body) = beat(&app, THEIRS, &guest).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
     }
 
     fn nowhere() -> PathBuf {

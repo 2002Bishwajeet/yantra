@@ -884,14 +884,19 @@ pub fn cleared() -> String {
 
 /// The session token in a `Cookie` header, if any.
 pub fn token_in(headers: &axum::http::HeaderMap) -> Option<&str> {
+    cookie_in(headers, COOKIE)
+}
+
+/// The value of the cookie `name` in a `Cookie` header, if it has one.
+pub fn cookie_in<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(axum::http::header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .find_map(|pair| {
-            let (name, value) = pair.trim().split_once('=')?;
-            (name == COOKIE && !value.is_empty()).then_some(value)
+            let (found, value) = pair.trim().split_once('=')?;
+            (found == name && !value.is_empty()).then_some(value)
         })
 }
 

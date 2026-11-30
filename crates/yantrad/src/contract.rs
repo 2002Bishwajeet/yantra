@@ -20,6 +20,7 @@
 //! *browser* writes and the daemon reads (Y-129). `satisfies` checks the same
 //! thing about it, which is that the two sides spell one message identically;
 //! that the daemon then accepts it is [`crate::terminal`]'s own test.
+//! `guestInvite` and `guestJoin` travel the same way (Y-841).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,6 +75,9 @@ import type {
   Connection,
   Device,
   Event,
+  GuestInvite,
+  GuestInvited,
+  GuestJoin,
   Here,
   HomeOpened,
   Joined,
@@ -225,6 +229,7 @@ async fn answers() -> Vec<(&'static str, &'static str, Value)> {
     ];
     out.extend(crate::api::answers());
     out.extend(crate::carry::answers());
+    out.extend(crate::guest::answers());
     out.extend(crate::write::answers());
     out.extend(crate::placement::answers());
     out.extend(crate::push::answers());

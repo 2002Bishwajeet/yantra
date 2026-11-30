@@ -102,6 +102,9 @@ pub struct Fleet {
     pub look_at_release: Arc<tokio::sync::Notify>,
     /// What a page on `:7717` hands to itself on `:8443` (Y-652), in memory only.
     pub carry: crate::carry::Slots,
+    /// The guest links and leases (ADR-0048 decision 3), in memory only, so a
+    /// restart ends every one.
+    pub guests: crate::guest::Leases,
     /// Web Push to the installed dashboards (ADR-0047). `None` only in a
     /// test that needs none.
     pub push: Option<crate::push::Push>,
@@ -157,12 +160,19 @@ impl Default for Fleet {
             env: Arc::default(),
             left: Arc::default(),
             closing: tokio::sync::watch::Sender::new(false),
-            rooms: crate::room::Rooms::new(chats.clone(), None, None),
+            // An empty tailnet, so no caller is a guest.
+            rooms: crate::room::Rooms::new(
+                chats.clone(),
+                yantra_core::inventory::Fake::default(),
+                None,
+                None,
+            ),
             chats,
             pulls: crate::watch::Pulls::default(),
             look_at_agents: Arc::default(),
             look_at_release: Arc::default(),
             carry: crate::carry::Slots::default(),
+            guests: crate::guest::Leases::default(),
             push: None,
         }
     }

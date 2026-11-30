@@ -37,6 +37,14 @@ ADR-0016's predicate on them with no cookie, so only the owner's own node starts
 Wrong codes count for each caller node, and a node holds at most 16 open ceremonies. `passkey.rs`
 keeps the passkeys and token hashes in `passkeys.toml`, `0600`, and never a token.
 
+**A path under `/api/guest/` asks for a lease in place of the owner**
+([ADR-0048](../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md) decisions 3 and 5, Y-841).
+`passes` sends it to `guest::admitted` before `identify`, so a passkey session and an agent token
+count for nothing there. `POST /api/guest/join` is the one guest route that needs no lease, because
+its code is the proof. A guest write gets the same `Origin` check, and a read-only session gets its
+403 there too. `presented` never reads the guest cookie, so it passes no owner route. The section
+*The routes that hold a guest* has the rest.
+
 **A session may be read-only** (ADR-0044's note of 2026-11-24, Y-835). The build loop reads the box
 with one. `POST /api/sessions/read/{name}` makes it for the owner and answers the token once, in the
 body and in no cookie. `identify` names its caller `Who::Reader`. Three rules bind it:
@@ -1135,6 +1143,45 @@ the wait and the wakes.
   `acceptEdits`, a waiting read, the pause and the resume. No real `claude` calls the route there,
   because a fixture cannot reach the host's loopback.
 
+## The routes that hold a guest
+
+[`guest.rs`](src/guest.rs) (Y-841,
+[ADR-0048](../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md) decisions 2, 3 and 5) makes
+the guest link and keeps the lease. [`yantra_multiplayer::lease`](../yantra-multiplayer/src/lease.rs)
+decides every rule. This crate holds the store in `Fleet::guests`, asks who calls, and sets the
+cookie.
+
+- **The owner makes a link with `POST /api/workspaces/{name}/threads/{thread}/invite`**, behind
+  `allowed()`. The body is `{"hours": 1 | 4 | 8}`, and the answer is **201** `{id, url}`. The `url`
+  is `write::dashboard_origin` and `/join/<code>`. Other hours are **400**. A thread with no row in
+  the thread store is **404**, and the route never asks ssh. An origin the daemon does not know yet
+  is **503**. A home thread has no invite route.
+- **`DELETE /api/guests/{id}` is *End***, behind `allowed()`. It ends the lease, or the link when
+  nobody opened it, and answers **204**. An id that names neither is **404**.
+- **A `POST` opens a link, and a `GET` never does.** A chat app fetches a link's preview from the
+  sender's phone, which is the owner's node. So `GET /join/<code>` is the dashboard and changes
+  nothing, and the page there sends `POST /api/guest/join` with `{code}`. The answer is **204** with
+  `__Host-yantra_guest`, which is `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/` and lasts the
+  cap. Every code that does not open is one **403** with one text.
+- **The caller is named before the code is read.** The address comes from `write::calling_from`,
+  which is ADR-0042's rule with no cookie. `Chat::identity` then asks `whois`. A tagged node or an
+  address no node holds is **403** and spends no code. A `tailscale` that cannot answer is **503**
+  and spends no code.
+- **`guest::admitted` is the one check of a guest request.** It needs the cookie and a live lease
+  whose node and user are the caller's. The gate asks it, and each guest handler asks again, as an
+  owner handler asks `allowed()`. A new guest route goes under `/api/guest/` and calls it.
+- **`POST /api/guest/heartbeat` keeps the lease**, and answers **204**. A lease ends after 5 minutes
+  with no heartbeat, at its cap, at *End*, or when the daemon restarts. Each is then a **403**.
+- **The log names a lease id and a node.** It never names a code or a token. A cookie that another
+  node sends is a warning with both.
+- **The invite and *End* have no CLI verb yet**, and
+  [ADR-0012](../../docs/adr/0012-the-cli-and-the-daemon-are-two-callers-of-one-library.md) asks for
+  one. This is an open gap and not a decision, as it is for a chat turn.
+- **The invite's answer and both bodies are in the contract.** `guest::answers()` gives
+  `contract.rs` the `{id, url}` answer and the `{hours}` and `{code}` bodies. `web/src/api.ts` types
+  them as `GuestInvited`, `GuestInvite` and `GuestJoin`. No page reads them yet.
+- The tests are in `main.rs`, over the whole `app` and the real gate, with a paused clock.
+
 ## The dashboard's types are checked against these routes, not trusted to match
 
 `contract.rs` (Y-124) drives the real `api::router()` over a fake snapshot and commits every answer
@@ -1162,7 +1209,8 @@ types appended at the end of `api.ts` in one block.
 
 **`terminalSize` is the entry travelling the other way** — a shape the *browser* writes and the
 daemon reads (Y-129). `satisfies` checks the same thing about it, which is that the two sides spell
-one message identically; that the daemon then accepts it is `terminal.rs`'s own test.
+one message identically; that the daemon then accepts it is `terminal.rs`'s own test. `guestInvite`
+and `guestJoin` travel the same way since Y-841.
 
 ## TLS is not this crate's job, and the kernel proves the proxy
 

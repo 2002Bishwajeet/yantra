@@ -12,13 +12,16 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::{mpsc, watch};
+use yantra_core::inventory::Inventory;
 use yantra_core::notify::{self, Relay};
+use yantra_multiplayer::lease::{Identity, Unasked};
 use yantra_multiplayer::room::{
     self, Activity, BUDGET, Home, Info, Message, Present, Reader, Sent, Summary, Thread,
 };
@@ -27,10 +30,11 @@ use yantra_multiplayer::{Chat, Woke};
 
 use crate::chat;
 
-/// The rooms' way into the chat threads: `chat::wake` and the threads' streams.
-struct Chats(chat::Registry);
+/// The crate's way into the daemon: `chat::wake`, the threads' streams, and
+/// `whois` for who a caller is.
+struct Chats<I>(chat::Registry, I);
 
-impl Chat for Chats {
+impl<I: Inventory + Clone + Send + Sync + 'static> Chat for Chats<I> {
     fn wake(&self, thread: Thread, prompt: String) -> Pin<Box<dyn Future<Output = Woke> + Send>> {
         Box::pin(chat::wake(
             self.0.clone(),
@@ -42,6 +46,24 @@ impl Chat for Chats {
 
     fn activity(&self, thread: &Thread) -> Option<Activity> {
         self.0.activity(&thread.workspace, &thread.thread)
+    }
+
+    fn identity(
+        &self,
+        from: IpAddr,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Identity>, Unasked>> + Send>> {
+        let inventory = self.1.clone();
+        Box::pin(async move {
+            match inventory.whois(from).await {
+                // A tagged node has no person accountable for it (ADR-0016).
+                Ok(Some(caller)) if caller.tags.is_empty() => Ok(Some(Identity {
+                    node: caller.node,
+                    user: caller.user,
+                })),
+                Ok(_) => Ok(None),
+                Err(error) => Err(Unasked(crate::write::chain(&error))),
+            }
+        })
     }
 }
 
@@ -89,18 +111,25 @@ impl std::fmt::Debug for Rooms {
 }
 
 impl Rooms {
-    /// Rooms that wake threads through `chats`, tell `pauses` when a room
-    /// waits for the owner, and keep their definitions in `dir`.
-    pub fn new(
+    /// Rooms that wake threads through `chats`, ask `inventory` who a guest
+    /// is, tell `pauses` when a room waits for the owner, and keep their
+    /// definitions in `dir`.
+    pub fn new<I: Inventory + Clone + Send + Sync + 'static>(
         chats: chat::Registry,
+        inventory: I,
         pauses: Option<mpsc::UnboundedSender<notify::Message>>,
         dir: Option<PathBuf>,
     ) -> Self {
         let turned = chats.changed();
         Self {
             turned,
-            ..Self::loading(dir, Arc::new(Chats(chats)), pauses)
+            ..Self::loading(dir, Arc::new(Chats(chats, inventory)), pauses)
         }
+    }
+
+    /// The daemon as the crate sees it, for the guest routes.
+    pub(crate) fn host(&self) -> Arc<dyn Chat> {
+        self.chat.clone()
     }
 
     /// These rooms, with `look` for the threads' streams, and `turned` bumped
@@ -621,6 +650,13 @@ pub(crate) mod tests {
         fn activity(&self, _: &Thread) -> Option<Activity> {
             None
         }
+
+        fn identity(
+            &self,
+            _: IpAddr,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<Identity>, Unasked>> + Send>> {
+            Box::pin(async { Ok(None) })
+        }
     }
 
     /// `chat`, whose threads' streams answer as `look` does.
@@ -640,6 +676,13 @@ pub(crate) mod tests {
 
         fn activity(&self, thread: &Thread) -> Option<Activity> {
             (self.look)(thread)
+        }
+
+        fn identity(
+            &self,
+            from: IpAddr,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<Identity>, Unasked>> + Send>> {
+            self.chat.identity(from)
         }
     }
     type Answer = Arc<Mutex<Woke>>;

@@ -604,6 +604,17 @@ pub(crate) async fn owner_node<I: Inventory>(
     authoriser.judge(&hop, headers, true).await
 }
 
+/// The address a guest calls from, by ADR-0042's rules and with no cookie.
+/// [`crate::guest`] asks who holds it (ADR-0048 decision 2).
+pub(crate) async fn calling_from<I: Inventory>(
+    authoriser: &Authoriser<I>,
+    peer: &Peer,
+    headers: &HeaderMap,
+) -> Result<IpAddr, Refused> {
+    let hop = authoriser.hop(peer).await;
+    authoriser.caller_address(&hop, headers, false)
+}
+
 /// [`allowed`] for a WebSocket upgrade, with the receiver that turns `true`
 /// when the caller's session is revoked (ADR-0044 decision 9).
 pub(crate) async fn allowed_socket<I: Inventory>(
@@ -664,7 +675,8 @@ pub(crate) struct Gate<I> {
 /// in `api.rs` among them, before its own handler runs. A write, and every
 /// WebSocket upgrade, also needs the dashboard's `Origin` when it names one
 /// (decision 5), an agent token reaches only [`agent_may`]'s routes, and a
-/// read-only session only [`reader_may`]'s.
+/// read-only session only [`reader_may`]'s. A path under `/guest/` asks for a
+/// lease in place of the owner (ADR-0048 decisions 3 and 5).
 pub(crate) async fn gate<I: Inventory + Clone + Send + Sync + 'static>(
     State(gate): State<Gate<I>>,
     request: axum::extract::Request,
@@ -692,9 +704,10 @@ async fn passes<I: Inventory>(
 ) -> Result<(), Refused> {
     let skips =
         unchecked(method, path) || (join_code(headers).is_some() && readiness(method, path));
+    let guest = path.strip_prefix("/guest/");
     // These leave before `identify`, which is where a read-only cookie is
     // refused. `GET /about` stays open to it: the dashboard loads it.
-    if (skips || ceremony(method, path))
+    if (skips || guest.is_some() || ceremony(method, path))
         && *method != axum::http::Method::GET
         && passkey::token_in(headers)
             .and_then(|token| gate.authoriser.passkeys.session(token))
@@ -709,26 +722,47 @@ async fn passes<I: Inventory>(
     if ceremony(method, path) {
         return owner_node(&gate.authoriser, &peer, headers).await.map(drop);
     }
-    let who = identify(&gate.authoriser, &peer, headers).await?;
     let writes = !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
         || headers.contains_key(axum::http::header::UPGRADE);
+    if let Some(route) = guest {
+        if writes {
+            own_origin(gate, headers).await?;
+        }
+        // The open presents a code and no lease. Its handler checks the code.
+        if route == "join" && *method == axum::http::Method::POST {
+            return Ok(());
+        }
+        return crate::guest::admitted(&gate.authoriser, &gate.fleet, &peer, headers)
+            .await
+            .map(drop);
+    }
+    let who = identify(&gate.authoriser, &peer, headers).await?;
     if matches!(who, Who::Reader(_)) && (writes || !reader_may(path)) {
         return Err(Refused::ReadOnly);
     }
-    if writes && let Some(origin) = headers.get(axum::http::header::ORIGIN) {
-        let origin = origin.to_str().unwrap_or("an unreadable origin");
-        if Some(origin)
-            != dashboard_origin(&gate.authoriser, &gate.fleet)
-                .await
-                .as_deref()
-        {
-            return Err(Refused::Origin(origin.to_owned()));
-        }
+    if writes {
+        own_origin(gate, headers).await?;
     }
     match who {
         Who::Agent { .. } if !agent_may(method, path) => Err(Refused::AgentScope),
         Who::Owner(..) | Who::Reader(_) | Who::Agent { .. } => Ok(()),
     }
+}
+
+/// ADR-0044 decision 5: a write that names an `Origin` names the dashboard's.
+async fn own_origin<I>(gate: &Gate<I>, headers: &HeaderMap) -> Result<(), Refused> {
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin = origin.to_str().unwrap_or("an unreadable origin");
+    if Some(origin)
+        != dashboard_origin(&gate.authoriser, &gate.fleet)
+            .await
+            .as_deref()
+    {
+        return Err(Refused::Origin(origin.to_owned()));
+    }
+    Ok(())
 }
 
 /// The paths a read-only session may `GET`: all but MCP, the passkey and
@@ -2712,7 +2746,7 @@ pub(crate) fn checked(machine: &str) -> Result<(), Refused> {
     })
 }
 
-fn no_store() -> Refused {
+pub(crate) fn no_store() -> Refused {
     Refused::Verb {
         status: StatusCode::SERVICE_UNAVAILABLE,
         said: "this daemon has no thread store".to_owned(),
