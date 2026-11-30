@@ -13,8 +13,14 @@ import { type AppRouter, getRouter } from '@/router'
  *  thing, so it is made the same way, and the router carries it as context so
  *  a loader can warm a read. */
 const SignIn = lazy(() => import('@/screens/sign-in/SignIn').then((module) => ({ default: module.SignIn })))
+const Guest = lazy(() => import('@/multiplayer/Guest').then((module) => ({ default: module.Guest })))
 
-export default function App({ router }: { router?: AppRouter }) {
+/** The code of a guest link, `/join/<code>` (ADR-0048 decision 1). */
+function guestCode(path: string): string | null {
+  return /^\/join\/([^/]+)\/?$/.exec(path)?.[1] ?? null
+}
+
+function Owner({ router }: { router?: AppRouter }) {
   const [client] = useState(makeQueryClient)
   const [made] = useState(() => router ?? getRouter(createBrowserHistory(), client))
   const out = useSignedOut()
@@ -31,5 +37,16 @@ export default function App({ router }: { router?: AppRouter }) {
         <RouterProvider router={made} />
       )}
     </QueryClientProvider>
+  )
+}
+
+export default function App({ router }: { router?: AppRouter }) {
+  // ADR-0048 decision 4: a guest gets one page and no router, so no other route exists for it.
+  const [code] = useState(() => guestCode(location.pathname))
+  if (code === null) return <Owner router={router} />
+  return (
+    <Suspense fallback={null}>
+      <Guest code={code} />
+    </Suspense>
   )
 }

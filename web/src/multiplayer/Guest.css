@@ -1,0 +1,186 @@
+/* The guest page (ADR-0048 decision 4, Y-842). No shell draws around it, so it
+   pads itself clear of the notch and the home indicator. */
+
+.guest {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+  color: var(--md-sys-color-on-surface);
+  background: var(--md-sys-color-surface);
+}
+
+/* One reading column for the bar, the conversation and the foot. */
+.guest__in {
+  box-sizing: border-box;
+  width: min(100%, calc(var(--m3-turn-max) + 32px));
+  margin-inline: auto;
+  padding-left: calc(16px + var(--m3-safe-left));
+  padding-right: calc(16px + var(--m3-safe-right));
+}
+
+.guest__bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-block: calc(12px + var(--m3-safe-top)) 12px;
+  background: var(--md-sys-color-surface-container);
+}
+
+.guest__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.guest__name {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.guest__title {
+  margin: 0;
+  font: var(--md-sys-typescale-emphasized-title-large);
+  letter-spacing: var(--md-sys-typescale-emphasized-title-large-tracking);
+}
+
+.guest__link {
+  flex: none;
+  font: var(--md-sys-typescale-label-large);
+  letter-spacing: var(--md-sys-typescale-label-large-tracking);
+}
+
+.guest__turns {
+  padding-block: 16px;
+}
+
+.guest__now {
+  position: sticky;
+  bottom: 0;
+  padding-block: 12px calc(12px + var(--m3-safe-bottom));
+  background: var(--md-sys-color-surface-container);
+}
+
+.guest__foot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.guest__foot p {
+  margin: 0;
+}
+
+.guest__status {
+  font: var(--md-sys-typescale-title-medium);
+  letter-spacing: var(--md-sys-typescale-title-medium-tracking);
+}
+
+/* What needs the owner is the one tinted surface on the page. */
+.guest__waits {
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 12px 16px;
+  border-radius: var(--md-sys-shape-corner-large-increased);
+  overflow-wrap: anywhere;
+  transition:
+    opacity var(--md-sys-motion-duration-default-effects) var(--md-sys-motion-spring-default-effects),
+    transform var(--md-sys-motion-duration-fast-spatial) var(--md-sys-motion-spring-fast-spatial);
+
+  @starting-style {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+/* A command can be any length, and the conversation must stay in view. */
+.guest__waits .chat__code {
+  max-height: 96px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .guest__waits {
+    transition: none;
+  }
+}
+
+/* The screens before and after a visit: one card on the surface. */
+
+.guest-gate {
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding:
+    calc(24px + var(--m3-safe-top))
+    calc(16px + var(--m3-safe-right))
+    calc(24px + var(--m3-safe-bottom))
+    calc(16px + var(--m3-safe-left));
+  color: var(--md-sys-color-on-surface);
+  background: var(--md-sys-color-surface);
+}
+
+.guest-gate__card {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  max-width: 440px;
+  padding: 32px 24px;
+  border-radius: var(--md-sys-shape-corner-extra-large);
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.guest-gate__mark {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 4px;
+  border-radius: var(--md-sys-shape-corner-large);
+  color: var(--md-sys-color-on-primary-container);
+  background: var(--md-sys-color-primary-container);
+}
+
+.guest-gate__mark svg {
+  width: 28px;
+  height: 28px;
+}
+
+.guest-gate__title {
+  margin: 0;
+  font: var(--md-sys-typescale-emphasized-headline-small);
+  letter-spacing: var(--md-sys-typescale-emphasized-headline-small-tracking);
+}
+
+.guest-gate__why {
+  margin: 0;
+}
+
+.guest-gate__actions {
+  display: flex;
+  flex-direction: column;
+  margin-top: 12px;
+}
+
+/* A phone has no room for a card on a surface: the words sit under the notch,
+   as the sign-in screen has them. */
+@media (max-width: 599px) {
+  .guest-gate {
+    align-content: start;
+    place-items: start stretch;
+    padding-block-start: calc(32px + var(--m3-safe-top));
+  }
+
+  .guest-gate__card {
+    padding: 0;
+    border-radius: 0;
+    background: none;
+  }
+}

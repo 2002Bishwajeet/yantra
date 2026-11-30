@@ -69,6 +69,13 @@ describe('workRows', () => {
     })
   })
 
+  it('says no "You" to a reader who did not send the turn', () => {
+    const stopped = (worked: Timeline['worked']) => workRows(view([tool('a', 1)], worked), false)[0]
+    expect(stopped({ 1: { state: 'cancelled', durationMs: 7000 } })).toMatchObject({ label: 'Stopped after 7s' })
+    expect(stopped({ 1: { state: 'cancelled' } })).toMatchObject({ label: 'Stopped' })
+    expect(stopped({ 1: { state: 'completed', durationMs: 4000 } })).toMatchObject({ label: 'Worked for 4s' })
+  })
+
   it('marks a failed turn', () => {
     expect(workRows(view([tool('a', 1)], { 1: { state: 'failed', durationMs: 2000 } }))[0]).toMatchObject({
       state: 'failed',

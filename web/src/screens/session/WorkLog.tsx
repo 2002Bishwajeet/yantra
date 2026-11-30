@@ -12,8 +12,7 @@ import { Disclosure } from '@/m3/disclosure/Disclosure'
 import { State, type MarkState } from '@/m3/mark/Mark'
 import { Mono, Text } from '@/m3/text/Text'
 import type { Message, Tool } from './timeline'
-import { RunAsOwner } from './RunAsOwner'
-import { sudoCommand } from './sudo'
+import { sudoCommand, type Sudo } from './sudo'
 import type { Row } from './workLog.logic'
 
 const KIND: Record<ItemType, string> = {
@@ -29,8 +28,14 @@ const STATUS: Record<Tool['status'], { state: MarkState; word: string }> = {
   failed: { state: 'failed', word: 'Failed' },
 }
 
-function Call(props: { tool: Tool; alone: boolean; turn: MarkState; machine: string; harness: Harness | null }) {
-  const { tool, alone, turn, machine, harness } = props
+function Call(props: {
+  tool: Tool
+  alone: boolean
+  turn: MarkState
+  harness: Harness | null
+  owner?: (sudo: Sudo) => ReactNode
+}) {
+  const { tool, alone, turn, harness, owner } = props
   const status = STATUS[tool.status]
   const sudo = sudoCommand(tool, harness)
   return (
@@ -46,7 +51,7 @@ function Call(props: { tool: Tool; alone: boolean; turn: MarkState; machine: str
         )}
       </div>
       {tool.title ? <Mono className="chat__tool-title chat__code">{tool.title}</Mono> : null}
-      {sudo ? <RunAsOwner machine={machine} sudo={sudo} /> : null}
+      {sudo && owner ? owner(sudo) : null}
       {tool.output ? (
         <Disclosure className="chat__tool-output" summary="Output" variant="quiet">
           <pre>{tool.output}</pre>
@@ -62,10 +67,11 @@ type Work = Extract<Row, { kind: 'work' }>
 export function WorkLog(props: {
   work: Work
   said: (message: Message) => ReactNode
-  machine: string
   harness: Harness | null
+  /** What a sudo command offers the owner (ADR-0046). A reader who is not the owner gets none. */
+  owner?: (sudo: Sudo) => ReactNode
 }) {
-  const { work, said, machine, harness } = props
+  const { work, said, harness, owner } = props
   const [chosen, setChosen] = useState<boolean | null>(null)
   const open = chosen ?? work.state === 'running'
   const body = useId()
@@ -85,7 +91,7 @@ export function WorkLog(props: {
       </button>
       <div className="chat__work-body" hidden={!open} id={body}>
         {work.items.map((item) =>
-          item.kind === 'tool' ? <Call alone={work.calls === 1} harness={harness} key={item.id} machine={machine} tool={item} turn={work.state} /> : <div key={item.id}>{said(item)}</div>,
+          item.kind === 'tool' ? <Call alone={work.calls === 1} harness={harness} key={item.id} owner={owner} tool={item} turn={work.state} /> : <div key={item.id}>{said(item)}</div>,
         )}
       </div>
     </section>

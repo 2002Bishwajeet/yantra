@@ -38,6 +38,23 @@ export default defineConfig({
       },
     ],
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        // Y-842: the guest page shares the chat's markdown, so Rolldown moves it out of the chat's
+        // chunk into a shared one. The diff viewer needs these few modules out of it. In a chunk of
+        // their own, the panel's budget counts them and not the whole markdown.
+        codeSplitting: {
+          groups: [
+            {
+              name: 'diff-shared',
+              test: /\/screens\/session\/diff\/editors\.ts$|\/node_modules\/(?:property-information|space-separated-tokens|comma-separated-tokens|ccount|hast-util-whitespace)\//,
+            },
+          ],
+        },
+      },
+    },
+  },
   // yantrad binds this machine's Tailscale addresses and refuses loopback
   // (R-22), so `npm run dev` supplies the real target.
   server: {
