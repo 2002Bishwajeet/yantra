@@ -1325,7 +1325,7 @@ mod tests {
     ) -> heartbeat::Fleet {
         let (store, _) = store::tests::scratch();
         store
-            .adopt(vec![store::tests::live("a", None, None)])
+            .adopt(vec![store::tests::live("a", Some(TITLE), None)])
             .await
             .expect("a row");
         heartbeat::Fleet {
@@ -1347,9 +1347,13 @@ mod tests {
     const INVITE: &str = "/api/workspaces/web/threads/a/invite";
     const JOIN: &str = "/api/guest/join";
     const BEAT: &str = "/api/guest/heartbeat";
+    const VISIT: &str = "/api/guest/visit";
+    const WATCH: &str = "/api/guest/chat";
+    const TITLE: &str = "Fix the flaky test";
     const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
     const NO_LINK: &str = "this guest link is not open";
     const NO_LEASE: &str = "no guest visit is live";
+    const FULL: &str = "five guests already watch this session";
 
     fn hex(text: &str) -> bool {
         text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit())
@@ -1760,6 +1764,235 @@ mod tests {
         joined(&app, &code).await;
         let (status, body) = beat(&app, THEIRS, &guest).await;
         assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+    }
+
+    /// ADR-0048 decision 4: 5 guests at once on one session.
+    #[tokio::test(start_paused = true)]
+    async fn five_guests_hold_a_session_and_the_sixth_link_opens_when_a_seat_is_free() {
+        let (passkeys, owner) = signed_in();
+        let app = hosted(&passkeys).await;
+        let mut first = None;
+        for _ in 0..5 {
+            let (id, code) = invited(&app, &owner, 1).await;
+            joined(&app, &code).await;
+            first.get_or_insert(id);
+        }
+        let (_, sixth) = invited(&app, &owner, 1).await;
+
+        for _ in 0..2 {
+            let (status, headers, body) = join(&app, MAC, &sixth).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+            assert!(body.starts_with(FULL), "{body}");
+            assert!(!headers.contains_key("set-cookie"), "a full answer");
+        }
+
+        let path = format!("/api/guests/{}", first.expect("five leases"));
+        let (status, body) = send(&app, "DELETE", &path, &[("cookie", &owner)]).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        let (status, headers, body) = join(&app, MAC, &sixth).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        assert!(headers.contains_key("set-cookie"), "the code was not spent");
+    }
+
+    async fn visit(
+        app: &Router,
+        from: SocketAddr,
+        cookie: &str,
+    ) -> (axum::http::StatusCode, String) {
+        send_from(app, from, "GET", VISIT, &[("cookie", cookie)], None).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_reads_the_title_of_its_session_and_nothing_else_of_it() {
+        let (app, owner, id, guest) = visited().await;
+
+        let (status, body) = visit(&app, THEIRS, &guest).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body, format!(r#"{{"title":"{TITLE}"}}"#));
+
+        for (from, cookie, why) in [
+            (THEIRS, "", "no cookie"),
+            (MAC, guest.as_str(), "another identity"),
+            (PHONE, owner.as_str(), "a passkey session"),
+        ] {
+            let (status, body) = visit(&app, from, cookie).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{why}: {body}");
+            assert!(body.starts_with(NO_LEASE), "{why}: {body}");
+        }
+
+        let path = format!("/api/guests/{id}");
+        let (status, body) = send(&app, "DELETE", &path, &[("cookie", &owner)]).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        let (status, body) = visit(&app, THEIRS, &guest).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::FORBIDDEN,
+            "after End: {body}"
+        );
+
+        let (app, _, _, guest) = visited().await;
+        tokio::time::advance(5 * MINUTE).await;
+        let (status, body) = visit(&app, THEIRS, &guest).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "silence: {body}");
+    }
+
+    /// An upgrade of the guest's socket from `from`, with the headers `with`.
+    async fn watch_from(
+        app: &Router,
+        from: SocketAddr,
+        with: &[(&str, &str)],
+    ) -> (axum::http::StatusCode, String) {
+        let mut headers = vec![
+            ("connection", "upgrade"),
+            ("upgrade", "websocket"),
+            ("sec-websocket-version", "13"),
+            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ];
+        headers.extend_from_slice(with);
+        send_from(app, from, "GET", WATCH, &headers, None).await
+    }
+
+    /// The guest's socket asks for a live lease and the dashboard's `Origin`,
+    /// and a passkey session or an agent token is no lease.
+    #[tokio::test(start_paused = true)]
+    async fn the_guest_socket_needs_a_live_lease_from_the_dashboards_own_page() {
+        let (passkeys, owner) = signed_in();
+        let bearer = format!("Bearer {}", passkeys.mint_agent("web").token);
+        let app = hosted(&passkeys).await;
+        let (id, code) = invited(&app, &owner, 1).await;
+        let guest = joined(&app, &code).await;
+
+        for (from, with, why) in [
+            (THEIRS, vec![], "no cookie"),
+            (PHONE, vec![("cookie", owner.as_str())], "a passkey session"),
+            (
+                THEIRS,
+                vec![("authorization", bearer.as_str())],
+                "an agent token",
+            ),
+            (MAC, vec![("cookie", guest.as_str())], "another identity"),
+        ] {
+            let (status, body) = watch_from(&app, from, &with).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{why}: {body}");
+            assert!(body.starts_with(NO_LEASE), "{why}: {body}");
+        }
+
+        let evil = [
+            ("cookie", guest.as_str()),
+            ("origin", "https://evil.example"),
+        ];
+        let (status, body) = watch_from(&app, THEIRS, &evil).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.contains("only the dashboard's own page may write"),
+            "{body}"
+        );
+
+        // The gate and the route pass the lease. `oneshot` holds no
+        // connection to upgrade, which is the 426.
+        let origin = format!("https://{HUB}:8443");
+        let ours = [("cookie", guest.as_str()), ("origin", origin.as_str())];
+        let (status, body) = watch_from(&app, THEIRS, &ours).await;
+        assert_eq!(status, axum::http::StatusCode::UPGRADE_REQUIRED, "{body}");
+
+        let path = format!("/api/guests/{id}");
+        let (status, body) = send(&app, "DELETE", &path, &[("cookie", &owner)]).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        let (status, body) = watch_from(&app, THEIRS, &ours).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::FORBIDDEN,
+            "after End: {body}"
+        );
+        assert!(body.starts_with(NO_LEASE), "{body}");
+    }
+
+    /// A lease on thread `a` of `workspace` that `guest` holds, as its id and
+    /// its token, made in the store with no request.
+    fn leased(
+        fleet: &heartbeat::Fleet,
+        workspace: &str,
+        guest: &yantra_multiplayer::lease::Identity,
+    ) -> (String, String) {
+        let now = tokio::time::Instant::now().into_std();
+        let thread = yantra_multiplayer::room::Thread {
+            workspace: workspace.to_owned(),
+            thread: "a".to_owned(),
+        };
+        let cap = yantra_multiplayer::lease::Cap::hours(1).expect("a cap");
+        let mut leases = fleet.guests.lock().expect("a lock");
+        let link = leases.invite(thread, cap, now).expect("entropy");
+        let (token, _) = leases
+            .open(&link.code, guest.clone(), now)
+            .expect("it opens");
+        (link.id, token)
+    }
+
+    fn their_identity() -> yantra_multiplayer::lease::Identity {
+        yantra_multiplayer::lease::Identity {
+            node: "nTHEIRS".to_owned(),
+            user: 2,
+        }
+    }
+
+    /// ADR-0048 decision 3: an open guest socket ends with its lease.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_guest_socket_learns_within_5_s_that_its_lease_ended() {
+        const SOON: std::time::Duration = std::time::Duration::from_secs(5);
+        let fleet = hosting(tailnet()).await;
+        let (id, token) = leased(&fleet, "web", &their_identity());
+        let ended = guest::lease_ended(fleet.guests.clone(), token, their_identity());
+        tokio::pin!(ended);
+
+        let waited = tokio::time::timeout(4 * MINUTE, &mut ended).await;
+        assert!(waited.is_err(), "the lease lives");
+        let now = tokio::time::Instant::now().into_std();
+        assert!(fleet.guests.lock().expect("a lock").end(&id, now));
+        let waited = tokio::time::timeout(SOON, &mut ended).await;
+        assert!(waited.is_ok(), "End");
+
+        let (_, token) = leased(&fleet, "web", &their_identity());
+        let ended = guest::lease_ended(fleet.guests.clone(), token, their_identity());
+        let waited = tokio::time::timeout(5 * MINUTE + SOON, ended).await;
+        assert!(waited.is_ok(), "5 minutes with no heartbeat");
+    }
+
+    /// Over a real listener: a lease upgrades, and what the daemon says of a
+    /// workspace it cannot load reaches the guest with no path and no name.
+    #[tokio::test]
+    async fn a_guest_socket_upgrades_and_the_daemons_words_name_no_path() {
+        use terminal::tests::{TEXT, connect_to, frame};
+        use tokio::io::AsyncBufReadExt;
+
+        let mut fake = tailnet();
+        let guest = fake.callers[&THEIRS.ip()].clone();
+        fake.callers
+            .insert(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), guest);
+        let fleet = hosting(fake.clone()).await;
+        let (_, token) = leased(&fleet, "yantra-test-no-such-workspace", &their_identity());
+        let authoriser =
+            write::Authoriser::new(fake, &[], Path::new(SOCKET), passkey::Passkeys::trusting());
+        let api = guest::router(authoriser, fleet);
+        let cookie = format!("Cookie: __Host-yantra_guest={token}\r\n");
+
+        let mut socket = connect_to(api, WATCH, &cookie).await;
+        let mut line = String::new();
+        socket.read_line(&mut line).await.expect("a status");
+        assert!(line.starts_with("HTTP/1.1 101"), "{line}");
+        while line != "\r\n" {
+            line.clear();
+            socket.read_line(&mut line).await.expect("a header");
+        }
+        let (op, said) = frame(&mut socket).await.expect("a frame");
+        assert_eq!(op, TEXT);
+        let said: serde_json::Value = serde_json::from_slice(&said).expect("JSON");
+        assert_eq!(
+            said,
+            serde_json::json!({"type": "error", "kind": "unreachable",
+                               "said": "the session cannot be reached now"})
+        );
+        let (op, _) = frame(&mut socket).await.expect("a frame");
+        assert_eq!(op, 0x8, "a close frame");
     }
 
     fn nowhere() -> PathBuf {

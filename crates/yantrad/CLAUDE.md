@@ -953,6 +953,10 @@ a keeper on its machine ([`keep.rs`](../yantra-core/src/keep.rs)): the tmux sess
   about once and looked at again on each pass (Y-542). A keeper whose thread is gone is killed
   once its agent has ended. The session
   listing hides them, and `validate_name` refuses the prefix and `yantra-home` to a workspace.
+- **A guest's socket is not somebody attached** (Y-842). `Registry` counts the guest sockets of
+  each thread, and `Registry::watched` is true only when the keeper has more sockets than guests.
+  So a request that only a guest sees still notifies the owner, and a guest does not keep an idle
+  ACP agent. A guest counts from its upgrade, so the error is one notification too many.
 - **A request nobody is attached to see sends one notification** (Y-451), titled with
   `Phase::WaitingForApproval`'s headline. A Claude turn that ends with nobody attached, a wake
   included, sends one in `Phase::Completed` (ADR-0041 decision 3). The body names the workspace
@@ -1145,9 +1149,9 @@ the wait and the wakes.
 
 ## The routes that hold a guest
 
-[`guest.rs`](src/guest.rs) (Y-841,
-[ADR-0048](../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md) decisions 2, 3 and 5) makes
-the guest link and keeps the lease. [`yantra_multiplayer::lease`](../yantra-multiplayer/src/lease.rs)
+[`guest.rs`](src/guest.rs) (Y-841, Y-842,
+[ADR-0048](../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md) decisions 2 to 5) makes
+the guest link, keeps the lease and shows the guest one thread. [`yantra_multiplayer::lease`](../yantra-multiplayer/src/lease.rs)
 decides every rule. This crate holds the store in `Fleet::guests`, asks who calls, and sets the
 cookie.
 
@@ -1163,6 +1167,9 @@ cookie.
   nothing, and the page there sends `POST /api/guest/join` with `{code}`. The answer is **204** with
   `__Host-yantra_guest`, which is `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/` and lasts the
   cap. Every code that does not open is one **403** with one text.
+- **A thread holds 5 guests** (decision 4, Y-842). A sixth open is a **403** with its own text,
+  *five guests already watch this session*, and no cookie. It spends no code, so the link opens
+  when a seat is free, inside its 30 minutes.
 - **The caller is named before the code is read.** The address comes from `write::calling_from`,
   which is ADR-0042's rule with no cookie. `Chat::identity` then asks `whois`. A tagged node or an
   address no node holds is **403** and spends no code. A `tailscale` that cannot answer is **503**
@@ -1172,15 +1179,29 @@ cookie.
   owner handler asks `allowed()`. A new guest route goes under `/api/guest/` and calls it.
 - **`POST /api/guest/heartbeat` keeps the lease**, and answers **204**. A lease ends after 5 minutes
   with no heartbeat, at its cap, at *End*, or when the daemon restarts. Each is then a **403**.
+- **`GET /api/guest/visit` answers `{title}`**, the thread's title from the store or `null`, and
+  nothing else of the row. A store that cannot answer is `null`, because its error names a path.
+- **`GET /api/guest/chat?after=<cursor>` is the guest's socket** (decision 4, Y-842). The thread is
+  the lease's, and no query names one. The gate checks the `Origin`, because it is an upgrade. The
+  handler asks `admit` again and hands the socket to `chat::watch`. The socket asks `admit` every
+  5 s and closes when the lease ended, so *End* closes it. The socket is not a heartbeat: the page
+  still sends the `POST`. A frame over 1 KiB closes the socket.
+- **A guest's socket only reads.** `chat::Watcher` passes a `ping` and drops every other frame and
+  every binary frame with no reply. It sends each `error` frame again as `{type, kind, said}` with
+  a fixed text for each kind, and `notLoggedIn` becomes `unreachable`. A `turn.completed` loses its
+  `message`. So no ssh or git text, no machine, no account and no command reaches a guest. What the
+  agent wrote passes unchanged. A new `Kind` does not compile until it has a guest text.
 - **The log names a lease id and a node.** It never names a code or a token. A cookie that another
   node sends is a warning with both.
 - **The invite and *End* have no CLI verb yet**, and
   [ADR-0012](../../docs/adr/0012-the-cli-and-the-daemon-are-two-callers-of-one-library.md) asks for
   one. This is an open gap and not a decision, as it is for a chat turn.
-- **The invite's answer and both bodies are in the contract.** `guest::answers()` gives
-  `contract.rs` the `{id, url}` answer and the `{hours}` and `{code}` bodies. `web/src/api.ts` types
-  them as `GuestInvited`, `GuestInvite` and `GuestJoin`. No page reads them yet.
-- The tests are in `main.rs`, over the whole `app` and the real gate, with a paused clock.
+- **The answers and both bodies are in the contract.** `guest::answers()` gives `contract.rs` the
+  `{id, url}` and `{title}` answers and the `{hours}` and `{code}` bodies. `web/src/api.ts` types
+  them as `GuestInvited`, `GuestVisit`, `GuestInvite` and `GuestJoin`. The guest page in
+  `web/src/multiplayer/` reads `GuestJoin` and `GuestVisit`. No page makes an invite yet (Y-845).
+- The tests are in `main.rs`, over the whole `app` and the real gate, with a paused clock. One
+  test upgrades the guest's socket on a real listener. The `Watcher`'s tests are in `chat.rs`.
 
 ## The dashboard's types are checked against these routes, not trusted to match
 

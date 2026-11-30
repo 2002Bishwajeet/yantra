@@ -1,7 +1,11 @@
 //! The guest link and the lease on the wire
 //! ([ADR-0048](../../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md)
-//! decisions 2, 3 and 5). [`yantra_multiplayer::lease`] decides; this holds
+//! decisions 2 to 5). [`yantra_multiplayer::lease`] decides; this holds
 //! the store, asks who calls, and sets the cookie.
+//!
+//! **A guest reads one thread** (decision 4, Y-842): `GET /api/guest/visit`
+//! answers its title, and `GET /api/guest/chat` is [`crate::chat::watch`] on
+//! it. The thread is the lease's, and no request names one.
 //!
 //! **A `POST` opens a link, never a `GET`.** A chat app fetches a link's
 //! preview from the sender's phone, which is the owner's node. A `GET` that
@@ -11,12 +15,13 @@
 //! id and a node, and never a code or a token.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use yantra_core::inventory::Inventory;
 use yantra_multiplayer::lease::{self, Cap, Identity, Lease};
@@ -37,6 +42,10 @@ const BODY_LIMIT: usize = 1024;
 /// about a code.
 const NO_LINK: &str = "this guest link is not open: ask the owner for a new one";
 const NO_LEASE: &str = "no guest visit is live for this device: ask the owner for a new link";
+/// Its code still opens when a seat is free, so it has its own text.
+const FULL: &str = "five guests already watch this session: ask the owner to end a visit";
+/// How often an open guest socket asks whether its lease still lives.
+const LEASE_CHECK: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct Door<I> {
@@ -57,6 +66,8 @@ where
         .route("/guests/{id}", delete(end::<I>))
         .route("/guest/join", post(join::<I>))
         .route("/guest/heartbeat", post(heartbeat::<I>))
+        .route("/guest/visit", get(visit::<I>))
+        .route("/guest/chat", get(chat::<I>))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(Door { authoriser, fleet })
 }
@@ -245,7 +256,13 @@ async fn join<I: Inventory + Clone + Send + Sync + 'static>(
     let guest = calling(&state.authoriser, &state.fleet, &from, &headers).await?;
     let (token, lease) = lock(&state.fleet.guests)
         .open(&asked.code, guest, now())
-        .map_err(|_| refused(StatusCode::FORBIDDEN, NO_LINK))?;
+        .map_err(|error| {
+            let said = match error {
+                lease::Refused::Full => FULL,
+                _ => NO_LINK,
+            };
+            refused(StatusCode::FORBIDDEN, said)
+        })?;
     tracing::info!(
         "guest lease {}: opened by node {}",
         lease.id,
@@ -270,8 +287,68 @@ async fn heartbeat<I: Inventory + Clone + Send + Sync + 'static>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The invite's answer and the two bodies the browser writes, for the check
-/// in [`crate::contract`].
+#[derive(serde::Serialize)]
+struct Visit {
+    title: Option<String>,
+}
+
+/// What the guest's page says it shows: the thread's title, and nothing else
+/// of its row. A store that cannot answer is no title, so its error, which
+/// names a path, never reaches a guest.
+async fn visit<I: Inventory + Clone + Send + Sync + 'static>(
+    State(state): State<Door<I>>,
+    ConnectInfo(from): ConnectInfo<Peer>,
+    headers: HeaderMap,
+) -> Result<Json<Visit>, Refused> {
+    let lease = admitted(&state.authoriser, &state.fleet, &from, &headers).await?;
+    let Thread { workspace, thread } = &lease.thread;
+    let row = match &state.fleet.store {
+        Some(store) => store.get(workspace, thread).await.unwrap_or_else(|error| {
+            tracing::warn!("guest lease {}: no title: {}", lease.id, chain(&error));
+            None
+        }),
+        None => None,
+    };
+    Ok(Json(Visit {
+        title: row.and_then(|row| row.title),
+    }))
+}
+
+/// The guest's socket on the lease's thread (decision 4). It closes within
+/// [`LEASE_CHECK`] of the lease's end, whatever ended it.
+async fn chat<I: Inventory + Clone + Send + Sync + 'static>(
+    State(state): State<Door<I>>,
+    ConnectInfo(from): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    uri: Uri,
+    upgrade: WebSocketUpgrade,
+) -> Result<Response, Refused> {
+    let (token, guest) = presented(&state.authoriser, &state.fleet, &from, &headers).await?;
+    let lease = lock(&state.fleet.guests)
+        .admit(token, &guest, now())
+        .map_err(|error| no_lease(&error, &guest))?;
+    tracing::info!("guest lease {}: node {} watches", lease.id, guest.node);
+    let ended = lease_ended(Arc::clone(&state.fleet.guests), token.to_owned(), guest);
+    let registry = state.fleet.chats.clone();
+    Ok(crate::chat::watch(
+        upgrade,
+        registry,
+        lease.thread,
+        &uri,
+        ended,
+    ))
+}
+
+/// Ends within [`LEASE_CHECK`] of the end of the lease that `token` names.
+pub(crate) async fn lease_ended(leases: Leases, token: String, guest: Identity) {
+    let mut checks = tokio::time::interval(LEASE_CHECK);
+    while lock(&leases).admit(&token, &guest, now()).is_ok() {
+        checks.tick().await;
+    }
+}
+
+/// The invite's and the visit's answers and the two bodies the browser
+/// writes, for the check in [`crate::contract`].
 #[cfg(test)]
 pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> {
     vec![
@@ -294,6 +371,13 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
             "GuestJoin",
             serde_json::json!(Join {
                 code: "fedcba9876543210fedcba9876543210".to_owned(),
+            }),
+        ),
+        (
+            "guestVisit",
+            "GuestVisit",
+            serde_json::json!(Visit {
+                title: Some("Fix the flaky test".to_owned()),
             }),
         ),
     ]

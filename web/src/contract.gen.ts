@@ -27,6 +27,7 @@ import type {
   GuestInvite,
   GuestInvited,
   GuestJoin,
+  GuestVisit,
   Here,
   HomeOpened,
   Joined,
@@ -747,6 +748,10 @@ export const guestInvited = {
 export const guestJoin = {
   "code": "fedcba9876543210fedcba9876543210"
 } satisfies GuestJoin
+
+export const guestVisit = {
+  "title": "Fix the flaky test"
+} satisfies GuestVisit
 
 export const here = {
   "machine": "iphone"
