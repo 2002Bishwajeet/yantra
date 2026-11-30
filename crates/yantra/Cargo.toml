@@ -19,6 +19,7 @@ thiserror.workspace = true
 tokio.workspace = true
 ureq.workspace = true
 yantra-core.workspace = true
+yantra-multiplayer.workspace = true
 
 [dev-dependencies]
 # `yantra mcp`'s tests answer from a loopback daemon.

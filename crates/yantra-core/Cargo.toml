@@ -23,6 +23,8 @@ ureq.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+# `claude.rs` checks that every room tool is allowed (Y-839).
+yantra-multiplayer.workspace = true
 # The one-off terminal's podman test captures every thread's log while a
 # real password goes through the pty (Y-394, ADR-0030).
 tracing.workspace = true

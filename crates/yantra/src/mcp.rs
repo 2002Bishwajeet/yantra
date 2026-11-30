@@ -12,7 +12,7 @@
  */
 //! `yantra mcp`: a stdio MCP server whose tools call `yantrad`'s `/api/tasks`,
 //! so the main agent can delegate work (ADR-0033 decision 5). The room tools
-//! are `yantra_core::room`'s, forwarded to `/api/mcp`, where the reader is
+//! are `yantra_multiplayer::room`'s, forwarded to `/api/mcp`, where the reader is
 //! the caller's node with no thread, and this process's own session id, so
 //! two main agents on one machine are two members (ADR-0038 decision 2).
 //!
@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use yantra_core::delegate;
-use yantra_core::room::{self, PROTOCOL_VERSIONS as SUPPORTED};
+use yantra_multiplayer::room::{self, PROTOCOL_VERSIONS as SUPPORTED};
 
 const PARSE_ERROR: i64 = -32700;
 const METHOD_NOT_FOUND: i64 = -32601;
