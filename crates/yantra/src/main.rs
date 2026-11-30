@@ -1114,8 +1114,8 @@ fn passkey_command(action: &PasskeyAction) -> ExitCode {
 }
 
 async fn room_resume(name: String, daemon: String) -> ExitCode {
-    if !yantra_core::room::valid_name(&name) {
-        eprintln!("yantra: {}", yantra_core::room::Error::BadName(name));
+    if !yantra_multiplayer::room::valid_name(&name) {
+        eprintln!("yantra: {}", yantra_multiplayer::room::Error::BadName(name));
         return ExitCode::FAILURE;
     }
     let room = name.clone();
@@ -1136,8 +1136,8 @@ async fn room_resume(name: String, daemon: String) -> ExitCode {
 }
 
 async fn room_post(name: String, text: String, daemon: String) -> ExitCode {
-    if !yantra_core::room::valid_name(&name) {
-        eprintln!("yantra: {}", yantra_core::room::Error::BadName(name));
+    if !yantra_multiplayer::room::valid_name(&name) {
+        eprintln!("yantra: {}", yantra_multiplayer::room::Error::BadName(name));
         return ExitCode::FAILURE;
     }
     let room = name.clone();
@@ -1172,11 +1172,11 @@ async fn room_verb(
     done: impl FnOnce(&serde_json::Value),
 ) -> ExitCode {
     if let Some(name) = name
-        && !yantra_core::room::valid_name(name)
+        && !yantra_multiplayer::room::valid_name(name)
     {
         eprintln!(
             "yantra: {}",
-            yantra_core::room::Error::BadName(name.to_owned())
+            yantra_multiplayer::room::Error::BadName(name.to_owned())
         );
         return ExitCode::FAILURE;
     }

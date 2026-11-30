@@ -96,7 +96,7 @@ impl Definition {
         }
         if let Some(bad) = std::iter::once(&self.workspace)
             .chain(&self.workspaces)
-            .find(|workspace| !crate::workspace::usable_name(workspace))
+            .find(|workspace| !usable_name(workspace))
         {
             return Err(Error::BadWorkspace(bad.clone()));
         }
@@ -112,6 +112,14 @@ impl Definition {
         }
         Ok(())
     }
+}
+
+// A copy of `yantra_core::workspace::usable_name`; a yantrad test keeps the two equal.
+fn usable_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// A blank brief is no brief.

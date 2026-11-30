@@ -89,7 +89,7 @@ async fn keep<I: Inventory + Clone + Send + Sync + 'static>(
             "the body is not an object of strings",
         ));
     };
-    let Some(id) = yantra_core::room::session_id() else {
+    let Some(id) = yantra_multiplayer::room::session_id() else {
         return Ok(failed(
             StatusCode::INTERNAL_SERVER_ERROR,
             "this machine has no entropy for an id",

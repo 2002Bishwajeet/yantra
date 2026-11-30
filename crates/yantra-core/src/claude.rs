@@ -2858,13 +2858,17 @@ mod tests {
     #[test]
     fn every_room_tool_is_allowed_without_a_prompt() {
         let allowed: Vec<&str> = ROOM_TOOLS.split(',').collect();
-        for tool in crate::room::TOOLS {
+        for tool in yantra_multiplayer::room::TOOLS {
             assert!(
                 allowed.contains(&format!("mcp__{ROOM_SERVER}__{tool}").as_str()),
                 "{tool} is not in {ROOM_TOOLS}"
             );
         }
-        assert_eq!(allowed.len(), crate::room::TOOLS.len(), "{ROOM_TOOLS}");
+        assert_eq!(
+            allowed.len(),
+            yantra_multiplayer::room::TOOLS.len(),
+            "{ROOM_TOOLS}"
+        );
     }
 
     /// Claude's acceptEdits still asks about an edit outside its directories,

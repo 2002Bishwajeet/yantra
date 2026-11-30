@@ -39,9 +39,11 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use yantra_core::identity;
 use yantra_core::inventory::{Inventory, MachineInfo};
-use yantra_core::room::{self, Call, Kind, Message, Presence, Present, Reader, Summary, Thread};
-use yantra_core::room_file::{self, Definition};
 use yantra_core::workspace;
+use yantra_multiplayer::room::{
+    self, Call, Kind, Message, Presence, Present, Reader, Summary, Thread,
+};
+use yantra_multiplayer::room_file::{self, Definition};
 
 use crate::room::Rooms;
 use crate::write::{Authoriser, Peer, Refused, Who, allowed, identify, reading};
@@ -1100,7 +1102,7 @@ mod tests {
     }
 
     /// An app whose threads' streams answer as `look` does.
-    fn app_looking(look: crate::room::Look) -> App {
+    fn app_looking(look: crate::room::tests::Look) -> App {
         let (rooms, woke, pauses) = rooms();
         let rooms = rooms.looking(look, watch::Sender::new(0).subscribe());
         serve(fake(), rooms, woke, pauses)

@@ -1,10 +1,10 @@
 //! The rooms this daemon holds in memory, and the wakes a message starts
 //! ([ADR-0038](../../../docs/adr/0038-rooms-and-guest-devices.md) decisions 1,
-//! 3 and 4). [`yantra_core::room`] decides; this holds the store, wakes the
+//! 3 and 4). [`yantra_multiplayer::room`] decides; this holds the store, wakes the
 //! member threads off the request path, and waits in memory for `room_read`.
 //!
 //! **Only a room's definition is persisted** ([ADR-0039](../../../docs/adr/0039-a-room-is-a-shared-project.md)
-//! decision 2), through [`yantra_core::room_file`]. A restart reloads each
+//! decision 2), through [`yantra_multiplayer::room_file`]. A restart reloads each
 //! defined room with one system message, and loses every message, member,
 //! cursor, count and pause, and every room an agent made. The log names a
 //! room, a seq and counts, and never a message's text or a brief (Q5).
@@ -19,19 +19,31 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::{mpsc, watch};
 use yantra_core::notify::{self, Relay};
-use yantra_core::room::{
+use yantra_multiplayer::room::{
     self, Activity, BUDGET, Home, Info, Message, Present, Reader, Sent, Summary, Thread,
 };
-use yantra_core::room_file::{self, Definition};
+use yantra_multiplayer::room_file::{self, Definition};
+use yantra_multiplayer::{Chat, Woke};
 
-use crate::chat::{self, Woke};
+use crate::chat;
 
-/// Starts a turn in a member thread, or waits for one to start, and says
-/// what came of it. A test captures it.
-pub(crate) type Wake =
-    Arc<dyn Fn(Thread, String) -> Pin<Box<dyn Future<Output = Woke> + Send>> + Send + Sync>;
-/// What an owner thread's stream says it is doing. A test answers its own.
-pub(crate) type Look = Arc<dyn Fn(&Thread) -> Option<Activity> + Send + Sync>;
+/// The rooms' way into the chat threads: `chat::wake` and the threads' streams.
+struct Chats(chat::Registry);
+
+impl Chat for Chats {
+    fn wake(&self, thread: Thread, prompt: String) -> Pin<Box<dyn Future<Output = Woke> + Send>> {
+        Box::pin(chat::wake(
+            self.0.clone(),
+            thread.workspace,
+            thread.thread,
+            prompt,
+        ))
+    }
+
+    fn activity(&self, thread: &Thread) -> Option<Activity> {
+        self.0.activity(&thread.workspace, &thread.thread)
+    }
+}
 
 #[derive(Clone)]
 pub struct Rooms {
@@ -39,8 +51,7 @@ pub struct Rooms {
     /// Bumped on every message and every change of a member's own presence,
     /// so a waiting read or events wait looks again.
     said: watch::Sender<u64>,
-    wake: Wake,
-    look: Look,
+    chat: Arc<dyn Chat>,
     /// [`chat::Registry::changed`], so an events wait sees a thread's turn.
     turned: watch::Receiver<u64>,
     waking: Arc<Mutex<Waking>>,
@@ -86,30 +97,21 @@ impl Rooms {
         dir: Option<PathBuf>,
     ) -> Self {
         let turned = chats.changed();
-        let looked = chats.clone();
-        let look: Look =
-            Arc::new(move |thread: &Thread| looked.activity(&thread.workspace, &thread.thread));
-        let wake: Wake = Arc::new(move |thread: Thread, prompt: String| {
-            Box::pin(chat::wake(
-                chats.clone(),
-                thread.workspace,
-                thread.thread,
-                prompt,
-            ))
-        });
         Self {
-            look,
             turned,
-            ..Self::loading(dir, wake, pauses)
+            ..Self::loading(dir, Arc::new(Chats(chats)), pauses)
         }
     }
 
     /// These rooms, with `look` for the threads' streams, and `turned` bumped
     /// when it may answer otherwise.
     #[cfg(test)]
-    pub(crate) fn looking(self, look: Look, turned: watch::Receiver<u64>) -> Self {
+    pub(crate) fn looking(self, look: tests::Look, turned: watch::Receiver<u64>) -> Self {
         Self {
-            look,
+            chat: Arc::new(tests::Looking {
+                chat: self.chat.clone(),
+                look,
+            }),
             turned,
             ..self
         }
@@ -117,16 +119,16 @@ impl Rooms {
 
     #[cfg(test)]
     pub(crate) fn waking(
-        wake: Wake,
+        wake: tests::Wake,
         pauses: Option<mpsc::UnboundedSender<notify::Message>>,
     ) -> Self {
-        Self::loading(None, wake, pauses)
+        Self::loading(None, Arc::new(tests::Fake(wake)), pauses)
     }
 
     /// Opens each definition in `dir`, each with the restart's system message.
     pub(crate) fn loading(
         dir: Option<PathBuf>,
-        wake: Wake,
+        chat: Arc<dyn Chat>,
         pauses: Option<mpsc::UnboundedSender<notify::Message>>,
     ) -> Self {
         let mut store = room::Rooms::default();
@@ -150,8 +152,7 @@ impl Rooms {
         Self {
             store: Arc::new(Mutex::new(store)),
             said: watch::Sender::new(0),
-            wake,
-            look: Arc::new(|_| None),
+            chat,
             turned: watch::Sender::new(0).subscribe(),
             waking: Arc::default(),
             pauses,
@@ -353,7 +354,9 @@ impl Rooms {
     pub fn info(&self, reader: &Reader, label: &str, name: &str) -> Result<Info, room::Error> {
         let mut store = self.lock();
         self.admit(&store, name)?;
-        store.info(name, reader, label, SystemTime::now(), &*self.look)
+        store.info(name, reader, label, SystemTime::now(), |thread| {
+            self.chat.activity(thread)
+        })
     }
 
     /// What `reader` says it is doing, for `room_status`.
@@ -375,7 +378,8 @@ impl Rooms {
 
     /// Each member's presence, for the dashboard.
     pub fn presence(&self, name: &str) -> Result<Vec<Present>, room::Error> {
-        self.lock().presence(name, SystemTime::now(), &*self.look)
+        self.lock()
+            .presence(name, SystemTime::now(), |thread| self.chat.activity(thread))
     }
 
     /// The messages after seq `after`, the members' presence and the last
@@ -399,7 +403,7 @@ impl Rooms {
             let now = SystemTime::now();
             let (messages, present, last, away) = {
                 let mut store = self.lock();
-                let present = store.presence(name, now, &*self.look)?;
+                let present = store.presence(name, now, |thread| self.chat.activity(thread))?;
                 let (messages, last) = store.since(name, after)?;
                 (messages, present, last, store.next_away(name, now))
             };
@@ -448,7 +452,7 @@ impl Rooms {
                 .map(|job| job.prompt.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let woke = (self.wake)(thread.clone(), prompt).await;
+            let woke = self.chat.wake(thread.clone(), prompt).await;
             if woke == Woke::Started {
                 continue;
             }
@@ -596,6 +600,48 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) type Woken = Arc<Mutex<Vec<(Thread, String)>>>;
+    /// Starts a turn in a member thread, and says what came of it.
+    pub(crate) type Wake =
+        Arc<dyn Fn(Thread, String) -> Pin<Box<dyn Future<Output = Woke> + Send>> + Send + Sync>;
+    /// What a thread's stream says it is doing.
+    pub(crate) type Look = Arc<dyn Fn(&Thread) -> Option<Activity> + Send + Sync>;
+
+    /// A [`Chat`] whose wakes go to `Wake` and whose threads are all quiet.
+    pub(crate) struct Fake(pub(crate) Wake);
+
+    impl Chat for Fake {
+        fn wake(
+            &self,
+            thread: Thread,
+            prompt: String,
+        ) -> Pin<Box<dyn Future<Output = Woke> + Send>> {
+            (self.0)(thread, prompt)
+        }
+
+        fn activity(&self, _: &Thread) -> Option<Activity> {
+            None
+        }
+    }
+
+    /// `chat`, whose threads' streams answer as `look` does.
+    pub(crate) struct Looking {
+        pub(crate) chat: Arc<dyn Chat>,
+        pub(crate) look: Look,
+    }
+
+    impl Chat for Looking {
+        fn wake(
+            &self,
+            thread: Thread,
+            prompt: String,
+        ) -> Pin<Box<dyn Future<Output = Woke> + Send>> {
+            self.chat.wake(thread, prompt)
+        }
+
+        fn activity(&self, thread: &Thread) -> Option<Activity> {
+            (self.look)(thread)
+        }
+    }
     type Answer = Arc<Mutex<Woke>>;
 
     /// Rooms whose wakes land in a list, whose pauses land in a channel, and
@@ -616,6 +662,27 @@ pub(crate) mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// `room_file` keeps its own copy of the workspace name rule, so the
+    /// crate needs no Yantra crate (Y-839). This keeps the two copies equal.
+    #[test]
+    fn a_room_takes_the_workspace_names_a_workspace_takes() {
+        for name in ["web", "a_b-9", "", "a b", "../x", "x/y", "é", "a.b"] {
+            let definition = Definition {
+                name: "r".to_owned(),
+                workspace: name.to_owned(),
+                brief: None,
+                base: None,
+                workspaces: Vec::new(),
+                made_at: 0,
+            };
+            assert_eq!(
+                definition.check().is_ok(),
+                yantra_core::workspace::usable_name(name),
+                "{name:?}"
+            );
+        }
     }
 
     fn no_wake() -> Wake {
@@ -642,7 +709,7 @@ pub(crate) mod tests {
             Box::pin(async move { woke })
         });
         (
-            Rooms::loading(Some(scratch()), wake, Some(pauses)),
+            Rooms::loading(Some(scratch()), Arc::new(Fake(wake)), Some(pauses)),
             woken,
             heard,
             answer,
@@ -1067,7 +1134,7 @@ pub(crate) mod tests {
         }
         std::fs::write(dir.join("broken.toml"), "workspace = [").expect("written");
 
-        let rooms = Rooms::loading(Some(dir.clone()), no_wake(), None);
+        let rooms = Rooms::loading(Some(dir.clone()), Arc::new(Fake(no_wake())), None);
         let listed = rooms.list();
         let names: Vec<&str> = listed.iter().map(|room| room.name.as_str()).collect();
         assert_eq!(names, ["alpha", "beta"], "the bad file is skipped");
@@ -1087,7 +1154,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn create_writes_first_refuses_an_existing_name_and_end_removes_both() {
         let dir = scratch();
-        let rooms = Rooms::loading(Some(dir.clone()), no_wake(), None);
+        let rooms = Rooms::loading(Some(dir.clone()), Arc::new(Fake(no_wake())), None);
         let summary = rooms.create(&definition("home")).expect("made");
         assert_eq!(
             (summary.messages, summary.workspace.as_deref()),

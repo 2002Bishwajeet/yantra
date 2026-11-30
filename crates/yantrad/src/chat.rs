@@ -120,11 +120,11 @@ use yantra_core::inventory::Inventory;
 use yantra_core::keep::{self, Cursor, File, Keeper, Limits};
 use yantra_core::logs::{self, Who};
 use yantra_core::notify::{self, Phase, Relay, encoded};
-use yantra_core::room;
 use yantra_core::ssh::{self, Exec as _, Ssh};
 use yantra_core::thread::{self, Place};
 use yantra_core::tmux::Tmux;
 use yantra_core::workspace::{self, Workspace};
+use yantra_multiplayer::{Woke, room};
 
 use crate::passkey::AgentToken;
 use crate::store::Store;
@@ -1657,17 +1657,6 @@ type Queued = (String, oneshot::Sender<Woke>);
 /// that keeper's first frame, or why the turn queued for it did not start.
 type Waiter = oneshot::Sender<Following>;
 type Following = Result<broadcast::Receiver<Sent>, Failure>;
-
-/// What a room's wake of a thread came to (ADR-0038 decision 3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Woke {
-    /// A turn started with the prompt.
-    Started,
-    /// No turn started, and a later wake may start one.
-    Failed,
-    /// No wake reaches this thread: it is an ACP thread, or it is gone.
-    Never,
-}
 
 impl Held {
     /// Takes the turns held for `live`'s thread, and tells every socket the queue is empty.
@@ -4322,7 +4311,7 @@ async fn claude_next<M: Machine>(
     let (prompts, told): (Vec<String>, Vec<_>) = queued.into_iter().unzip();
     let turn = Next {
         text: prompts.join("\n\n"),
-        mode: room::cap(machine.registry().mode(&live.id).unwrap_or_default()),
+        mode: cap(machine.registry().mode(&live.id).unwrap_or_default()),
         interaction: Interaction::Build,
         model: None,
         effort: None,
@@ -4737,7 +4726,18 @@ pub async fn wake(registry: Registry, workspace: String, thread: String, prompt:
     })
 }
 
-/// The turn runs at [`room::cap`] of the person's last mode, and as
+/// The mode a turn that a room message started runs in: never above
+/// `acceptEdits` (ADR-0038 decision 5).
+fn cap(mode: PermissionMode) -> PermissionMode {
+    match mode {
+        PermissionMode::Supervised => PermissionMode::Supervised,
+        PermissionMode::AutoAcceptEdits | PermissionMode::Auto | PermissionMode::FullAccess => {
+            PermissionMode::AutoAcceptEdits
+        }
+    }
+}
+
+/// The turn runs at [`cap`] of the person's last mode, and as
 /// `Supervised` when this daemon has not seen one. An ACP thread is never
 /// woken: `--mcp-config` is Claude's. A queued prompt resolves when the turn
 /// it waits for ends and the next one starts or cannot. Boxed, because a
@@ -4787,7 +4787,7 @@ fn wake_on<M: Machine>(
                 checkpointed = true;
                 continue;
             }
-            let mode = room::cap(machine.registry().mode(&place.id).unwrap_or_default());
+            let mode = cap(machine.registry().mode(&place.id).unwrap_or_default());
             let turn = Next {
                 text: prompt.clone(),
                 mode,
@@ -10123,13 +10123,25 @@ mod tests {
         assert_eq!(wake.await.expect("no panic"), Woke::Started);
     }
 
+    #[test]
+    fn a_turn_a_message_starts_runs_at_most_in_accept_edits() {
+        assert_eq!(cap(PermissionMode::Supervised), PermissionMode::Supervised);
+        for mode in [
+            PermissionMode::AutoAcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ] {
+            assert_eq!(cap(mode), PermissionMode::AutoAcceptEdits, "{mode:?}");
+        }
+    }
+
     /// The review's finding: a queued prompt whose turn never started was
     /// counted as delivered, so the room never gave its messages back.
     #[tokio::test]
     async fn a_queued_room_message_whose_turn_cannot_start_reaches_the_threads_next_read() {
         let script = Arc::new(Script::default());
         let waker = Arc::clone(&script);
-        let wake: crate::room::Wake = Arc::new(move |_, prompt| {
+        let wake: crate::room::tests::Wake = Arc::new(move |_, prompt| {
             wake_on(Arc::clone(&waker), "web".to_owned(), place(), prompt)
         });
         let rooms = crate::room::Rooms::waking(wake, None);

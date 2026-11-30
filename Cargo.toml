@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/yantra-core", "crates/yantrad", "crates/yantra", "crates/yantra-agent", "crates/yantra-box", "crates/yantra-stt"]
+members = ["crates/yantra-core", "crates/yantra-multiplayer", "crates/yantrad", "crates/yantra", "crates/yantra-agent", "crates/yantra-box", "crates/yantra-stt"]
 
 [workspace.package]
 version = "0.15.0"
@@ -25,6 +25,7 @@ etcetera = "0.11"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "signal", "io-util", "sync"] }
 base64 = "0.23"
 yantra-core = { path = "crates/yantra-core" }
+yantra-multiplayer = { path = "crates/yantra-multiplayer" }
 getrandom = "0.4"
 # The heartbeat's `sent_at` is the first timestamp Yantra writes (ADR-0013).
 # `serde-well-known` is the whole of what it needs: RFC 3339 in and out.

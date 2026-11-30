@@ -504,7 +504,7 @@ fn chats(
 /// The rooms, whose pauses go to the installed dashboards and to the relay
 /// when there is one.
 fn rooms(chats: chat::Registry, push: push::Push) -> room::Rooms {
-    let dir = yantra_core::room_file::rooms_dir()
+    let dir = yantra_multiplayer::room_file::rooms_dir()
         .inspect_err(|error| tracing::warn!("no room can be defined: {error}"))
         .ok();
     let relay = yantra_core::notify::from_env();

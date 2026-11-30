@@ -1025,7 +1025,7 @@ The rules from before the keeper still hold:
 `POST /api/mcp` ([`mcp.rs`](src/mcp.rs), Y-534,
 [ADR-0038](../../docs/adr/0038-rooms-and-guest-devices.md)) serves the four room tools,
 `room_send`, `room_read`, `room_info` and `room_status` (Y-551), to live agents, and [`room.rs`](src/room.rs) holds the rooms in `Fleet::rooms`.
-[`yantra_core::room`](../yantra-core/src/room.rs) decides every rule; this crate holds the store,
+[`yantra_multiplayer::room`](../yantra-multiplayer/src/room.rs) decides every rule; this crate holds the store,
 the wait and the wakes.
 
 - **A small MCP subset.** POST takes one JSON-RPC message and answers JSON: `initialize`, `ping`,
@@ -1061,7 +1061,7 @@ the wait and the wakes.
 - **`room_send` never awaits ssh.** It takes each member thread's unseen messages under the
   store's lock and queues them for that thread. **One task per thread** sends its queue to
   `chat::wake`, one wake at a time, so a thread gets its messages in seq order. The wake finds the
-  thread and starts a Claude turn at `room::cap` of the person's last mode, or `Supervised` when
+  thread and starts a Claude turn at `chat::cap` of the person's last mode, or `Supervised` when
   this daemon has not seen one. A thread with a live keeper queues the prompt, and the keeper's
   task sends the queue as one prompt when its turn ends; the queue leaves the registry under the
   same lock as the keeper. A wake resolves only when a turn starts or cannot. A delivered message
@@ -1092,7 +1092,7 @@ the wait and the wakes.
   **503**.
 - **A room may have a definition** (Y-550, [ADR-0039](../../docs/adr/0039-a-room-is-a-shared-project.md)
   decision 2): `~/.config/yantra/rooms/<name>.toml`, through
-  [`room_file`](../yantra-core/src/room_file.rs). `POST /api/rooms` takes
+  [`room_file`](../yantra-multiplayer/src/room_file.rs). `POST /api/rooms` takes
   `{name, workspace, brief?, base?, workspaces?}` as application/json only, and answers **201** with
   the summary. A bad field is **400**, a workspace or a listed workspace that does not load **404**, an existing file **409**, and a
   file that cannot be written **500**. `PATCH /api/rooms/{room}` takes `{brief}`, where `null`

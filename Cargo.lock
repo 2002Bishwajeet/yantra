@@ -4150,6 +4150,7 @@ dependencies = [
  "tokio",
  "ureq 3.5.2",
  "yantra-core",
+ "yantra-multiplayer",
 ]
 
 [[package]]
@@ -4192,6 +4193,19 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq 3.5.2",
+ "yantra-multiplayer",
+]
+
+[[package]]
+name = "yantra-multiplayer"
+version = "0.15.0"
+dependencies = [
+ "etcetera",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
@@ -4240,6 +4254,7 @@ dependencies = [
  "webauthn-authenticator-rs",
  "webauthn-rs",
  "yantra-core",
+ "yantra-multiplayer",
 ]
 
 [[package]]
