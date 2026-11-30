@@ -223,7 +223,7 @@ pub async fn machine(name: &str, term: &str) -> Report {
         .and_then(|m| Ssh::new(m).map_err(|err| err.to_string()));
 
     let mut checks = match ssh {
-        Ok(ssh) => of_with(&ssh, term, Some(name)).await,
+        Ok(ssh) => Box::pin(of_with(&ssh, term, Some(name))).await,
         Err(reason) => nothing_asked(&format!("ssh could not be set up here: {reason}")),
     };
     if let Ok(dir) = identity::dir() {
@@ -262,7 +262,7 @@ pub async fn name_the_account(checks: &mut [Check], machine: &str, dir: &std::pa
 /// `term` is the terminal the caller is sitting at, which is what the terminfo
 /// check is about (I-36) — it is a property of the asker, not of the machine.
 pub async fn of<E: Exec + Sync>(exec: &E, term: &str) -> Vec<Check> {
-    of_with(exec, term, None).await
+    Box::pin(of_with(exec, term, None)).await
 }
 
 /// [`of`], reusing `machine`'s recent `sudo -n` answer where there is one (see
@@ -270,6 +270,9 @@ pub async fn of<E: Exec + Sync>(exec: &E, term: &str) -> Vec<Check> {
 ///
 /// The probes run at the same time, so a check takes about as long as its
 /// slowest probe (Y-830). The report keeps its order.
+///
+/// Each caller boxes this future. It is about 110 KiB, and an unboxed one put
+/// four copies on a test's stack and overflowed it (Y-832).
 async fn of_with<E: Exec + Sync>(exec: &E, term: &str, machine: Option<&str>) -> Vec<Check> {
     let gate = &Semaphore::new(AT_ONCE);
     // Alone and first: this command opens the ControlMaster, so the probes
