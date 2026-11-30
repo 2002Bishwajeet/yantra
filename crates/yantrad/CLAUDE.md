@@ -214,11 +214,19 @@ this shape refuses. It is memory, so a restart empties it and the next sweep fil
 
 **A sweep starts 30 s after the last start, or when the last sweep ends if it took longer**
 (Y-832). `doctor::PROBE_LIMIT` ends each command after the login at 10 s, and the login has
-`REACH_LIMIT`, 20 s. A machine that answers only its login ends its check 30 s later, so that
-sweep takes at most 50 s. A report is then at most that old plus the time of its own check, which
+`REACH_LIMIT`, 20 s. A machine that answers only its login ends its check at most 30 s later, so
+that sweep takes at most 50 s. A report is then at most that old plus the time of its own check, which
 is under 60 s for a machine that answers in its usual 2 to 3 s. The limit is for each command, so
-a probe that sends several slow commands can take longer. The limit ends the local `ssh` only
-(I-27): a command that hangs on a machine stays there, and each sweep can leave one more.
+a probe that sends several slow commands can take longer.
+
+**A command that hangs is one process on its machine, not one for each sweep** (Y-832). The limit
+ends the wait and not the far command (I-27). `Ssh::exec_within` keeps the local `ssh` until the far
+command ends, and does not send that command to that machine again before then. Its check reads
+*unknown* and says the command was not sent. A pressed Check that asks at the same moment as a
+sweep can start a second one, and no more. While three commands of one machine are past the
+limit, that machine is sent no more, so a sweep and a pressed Check stay within sshd's default
+`MaxSessions` of 10. The list is memory. A restart of the daemon, or a connection that drops,
+forgets a command that still runs there, and the next sweep can start it once more.
 
 **The hub is checked at start, before the first sweep** (Y-830). New session hides a hub with no
 report. So `look_at_hub` runs before each sweep and asks the hub alone when `checks` holds nothing

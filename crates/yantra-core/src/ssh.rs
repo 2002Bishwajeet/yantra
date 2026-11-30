@@ -19,7 +19,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::time::Instant;
 
 /// The longest `ControlPath` that works. The master binds the path plus a
 /// 17-character temporary suffix, so this is below `sun_path` (108 on Linux).
@@ -30,6 +33,12 @@ const CONTROL_PATH_LIMIT: usize = 90;
 
 /// How long an idle multiplexed connection is kept alive, in seconds.
 const CONTROL_PERSIST: &str = "300";
+
+/// How many commands of one machine may be past their limit before
+/// [`Exec::exec_within`] sends that machine no more. Each one holds a session
+/// on the shared connection, and sshd's default `MaxSessions` is 10 (R7).
+/// `doctor` has at most 8 in flight, so with 2 late the connection holds 10.
+const HELD: usize = 3;
 
 /// What a Tailscale SSH `check` rule says in its banner before it holds the auth
 /// stage. `join.sh` and `tests/fixture/listen.py` in yantrad read these words.
@@ -280,10 +289,14 @@ pub enum Error {
     #[error("could not forget the recorded host key: {said}")]
     Forget { said: String },
 
-    /// The caller stopped waiting, which ends the local `ssh` only: the far
-    /// command may still run (I-27).
+    /// The caller stopped waiting. The far command may still run (I-27).
     #[error("the command did not finish within {seconds}s")]
     TimedOut { seconds: u64 },
+
+    /// [`Exec::exec_within`] sent nothing, because one more run would be one
+    /// more process that machine keeps (I-27).
+    #[error("the command was not sent: {why}")]
+    NotSent { why: String },
 }
 
 /// The seam the layers above are tested against (§B2). Implementations of this
@@ -293,6 +306,49 @@ pub trait Exec {
         &self,
         command: &str,
     ) -> impl std::future::Future<Output = Result<Output, Error>> + Send;
+
+    /// [`Exec::exec`] that stops waiting at `limit`. A fake has no far side,
+    /// so this default only stops; [`Ssh`] also refuses to send the command
+    /// again while its last run has not ended.
+    fn exec_within(
+        &self,
+        command: &str,
+        limit: Duration,
+    ) -> impl std::future::Future<Output = Result<Output, Error>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            tokio::time::timeout(limit, self.exec(command))
+                .await
+                .unwrap_or(Err(Error::TimedOut {
+                    seconds: limit.as_secs(),
+                }))
+        }
+    }
+}
+
+/// One command sent with a limit whose local `ssh` has not ended. That `ssh`
+/// ends when the far command ends, so this is how long the machine keeps it.
+struct Run {
+    machine: Machine,
+    command: String,
+    late_at: Instant,
+}
+
+static RUNS: Mutex<Vec<Arc<Run>>> = Mutex::new(Vec::new());
+
+fn runs() -> MutexGuard<'static, Vec<Arc<Run>>> {
+    RUNS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes its run off [`RUNS`] when the local `ssh` ends, however it ends.
+struct Ended(Arc<Run>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        runs().retain(|run| !Arc::ptr_eq(run, &self.0));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -409,9 +465,62 @@ impl Exec for Ssh {
     async fn exec(&self, command: &str) -> Result<Output, Error> {
         self.exec_with("ssh", command).await
     }
+
+    async fn exec_within(&self, command: &str, limit: Duration) -> Result<Output, Error> {
+        self.within("ssh", command, limit).await
+    }
 }
 
 impl Ssh {
+    /// [`Exec::exec_within`] with the binary named, as [`Self::exec_with`] has.
+    /// The local `ssh` stays past the limit, because it ends when the far
+    /// command ends (I-27). Until then the command is not sent again (Y-832).
+    async fn within(&self, program: &str, command: &str, limit: Duration) -> Result<Output, Error> {
+        let ended = self.admit(command, limit)?;
+        let (ssh, program, command) = (self.clone(), program.to_owned(), command.to_owned());
+        let answer = tokio::spawn(async move {
+            let _ended = ended;
+            ssh.exec_with(&program, &command).await
+        });
+        match tokio::time::timeout(limit, answer).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(stopped)) => Err(Error::Transport {
+                host: self.machine.host.clone(),
+                diagnosis: format!("the wait for ssh stopped: {stopped}"),
+            }),
+            Err(_) => Err(Error::TimedOut {
+                seconds: limit.as_secs(),
+            }),
+        }
+    }
+
+    /// Records one more run on this machine, or says why `command` must wait.
+    fn admit(&self, command: &str, limit: Duration) -> Result<Ended, Error> {
+        let mut runs = runs();
+        let now = Instant::now();
+        let late: Vec<_> = runs
+            .iter()
+            .filter(|run| run.machine == self.machine && run.late_at <= now)
+            .collect();
+        if late.iter().any(|run| run.command == command) {
+            return Err(Error::NotSent {
+                why: "its last run on this machine has not ended".to_owned(),
+            });
+        }
+        if late.len() >= HELD {
+            return Err(Error::NotSent {
+                why: format!("{HELD} earlier commands on this machine have not ended"),
+            });
+        }
+        let run = Arc::new(Run {
+            machine: self.machine.clone(),
+            command: command.to_owned(),
+            late_at: now + limit,
+        });
+        runs.push(Arc::clone(&run));
+        Ok(Ended(run))
+    }
+
     /// [`Exec::exec`] with the binary named, so a test can stand a script in.
     async fn exec_with(&self, program: &str, command: &str) -> Result<Output, Error> {
         let m = &self.machine;
@@ -795,6 +904,122 @@ mod tests {
             "{err:?}"
         );
         assert!(!err.to_string().contains("https://"), "{err}");
+    }
+
+    /// An `ssh` that notes each run and stays while the `hold` file is there,
+    /// as the local `ssh` of a far command that hangs does.
+    struct Holding {
+        dir: PathBuf,
+        ssh: Ssh,
+    }
+
+    impl Holding {
+        fn new(label: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("yantra-held-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a dir");
+            std::fs::write(dir.join("hold"), "").expect("the hold file");
+            let at = dir.display();
+            std::fs::write(
+                dir.join("ssh"),
+                format!(
+                    "#!/bin/sh\necho run >>'{at}/runs'\n\
+                     while [ -e '{at}/hold' ]; do sleep 0.1; done\n"
+                ),
+            )
+            .expect("the fake");
+            std::fs::set_permissions(
+                dir.join("ssh"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .expect("executable");
+            let ssh = Ssh::new(test_machine("held", None, dir.join("state"))).expect("short");
+            Self { dir, ssh }
+        }
+
+        async fn ask(&self, ssh: &Ssh, command: &str, limit: Duration) -> Error {
+            let fake = self.dir.join("ssh");
+            ssh.within(fake.to_str().expect("utf-8"), command, limit)
+                .await
+                .expect_err("the fake never prints a status")
+        }
+
+        /// Waits for the fake's `count`th run, then says how many it made.
+        async fn sent(&self, count: usize) -> usize {
+            let made = || {
+                std::fs::read_to_string(self.dir.join("runs"))
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            };
+            for _ in 0..100 {
+                if made() >= count {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            made()
+        }
+    }
+
+    impl Drop for Holding {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const SOON: Duration = Duration::from_millis(200);
+
+    /// Y-832: a command that hangs is one process on its machine, and not one
+    /// more for each sweep that asks it.
+    #[tokio::test]
+    async fn a_command_past_its_limit_is_not_sent_again_until_it_ends() {
+        let held = Holding::new("again");
+
+        let first = held.ask(&held.ssh, "pactl", SOON).await;
+        assert!(matches!(first, Error::TimedOut { .. }), "{first:?}");
+        let again = held.ask(&held.ssh, "pactl", SOON).await;
+        assert!(matches!(again, Error::NotSent { .. }), "{again:?}");
+        let other = held.ask(&held.ssh, "gh", SOON).await;
+        assert!(matches!(other, Error::TimedOut { .. }), "{other:?}");
+        assert_eq!(held.sent(2).await, 2);
+
+        std::fs::remove_file(held.dir.join("hold")).expect("the hold file goes");
+        let machine = &held.ssh.machine;
+        for _ in 0..100 {
+            if runs().iter().all(|run| run.machine != *machine) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let after = held.ask(&held.ssh, "pactl", SOON * 100).await;
+        assert!(matches!(after, Error::Transport { .. }), "{after:?}");
+        assert_eq!(held.sent(3).await, 3);
+    }
+
+    /// Y-832: each late command holds a session, so `HELD` of them end the
+    /// asking for that machine and for no other.
+    #[tokio::test]
+    async fn a_machine_with_its_share_of_late_commands_is_sent_no_more() {
+        let held = Holding::new("share");
+
+        for n in 0..HELD {
+            let late = held.ask(&held.ssh, &format!("probe-{n}"), SOON).await;
+            assert!(matches!(late, Error::TimedOut { .. }), "{late:?}");
+        }
+        let more = held.ask(&held.ssh, "one-more", SOON).await;
+        assert!(
+            matches!(&more, Error::NotSent { why } if why.contains("earlier commands")),
+            "{more:?}"
+        );
+        assert_eq!(held.sent(HELD).await, HELD);
+
+        let state = held.dir.join("other-state");
+        let other = Ssh::new(test_machine("other", None, state)).expect("short");
+        let asked = held.ask(&other, "one-more", SOON).await;
+        assert!(matches!(asked, Error::TimedOut { .. }), "{asked:?}");
+        assert_eq!(held.sent(HELD + 1).await, HELD + 1);
     }
 
     fn test_machine(host: &str, port: Option<u16>, state_dir: PathBuf) -> Machine {

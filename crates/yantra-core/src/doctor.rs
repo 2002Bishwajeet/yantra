@@ -113,7 +113,8 @@ pub const PROBE_LIMIT: Duration = Duration::from_secs(10);
 
 /// How many probes of one check run at the same time. sshd's default
 /// `MaxSessions` is 10, and past it ssh makes new logins without an error (R7).
-/// A sweep and a pressed Check on one machine make 4 + 4.
+/// A sweep and a pressed Check on one machine make 4 + 4, and `ssh.rs` sends
+/// nothing while 3 commands are past their limit.
 const AT_ONCE: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -360,17 +361,14 @@ async fn of_with<E: Exec + Sync>(exec: &E, term: &str, machine: Option<&str>) ->
     ]
 }
 
-/// Ends each command at [`PROBE_LIMIT`], so a probe that hangs reads *unknown*
-/// and the check still ends (Y-832). The far command is not stopped (I-27).
+/// Stops waiting for each command at [`PROBE_LIMIT`], so a probe that hangs
+/// reads *unknown* and the check still ends (Y-832). The far command is not
+/// stopped (I-27), so [`Ssh`] does not send it again until it ends there.
 struct Limited<'a, E>(&'a E);
 
 impl<E: Exec + Sync> Exec for Limited<'_, E> {
     async fn exec(&self, command: &str) -> Result<ssh::Output, ssh::Error> {
-        tokio::time::timeout(PROBE_LIMIT, self.0.exec(command))
-            .await
-            .unwrap_or(Err(ssh::Error::TimedOut {
-                seconds: PROBE_LIMIT.as_secs(),
-            }))
+        self.0.exec_within(command, PROBE_LIMIT).await
     }
 }
 
@@ -1832,9 +1830,9 @@ mod tests {
         assert_eq!(check(&checks, GIT).state, State::Present);
     }
 
-    /// Y-832: the worst machine answers its login and nothing more. Its check
-    /// still ends, in three turns of `AT_ONCE` probes, and R-23 holds for
-    /// every check behind ssh.
+    /// Y-832: the worst machine answers its login and nothing more. With an
+    /// `Exec` that only stops waiting, its check still ends, in three turns
+    /// of `AT_ONCE` probes, and R-23 holds for every check behind ssh.
     #[tokio::test(start_paused = true)]
     async fn a_machine_that_answers_only_its_login_ends_in_three_limits() {
         let machine = Stuck(|command| command != "true");
@@ -1848,6 +1846,47 @@ mod tests {
             let behind = check(&checks, name);
             assert_eq!(behind.state, State::Unknown, "{name}: {}", behind.detail);
         }
+    }
+
+    /// Answers its login, and refuses each command after it as `Ssh` does
+    /// while an earlier run has not ended.
+    struct HeldBack;
+
+    impl Exec for HeldBack {
+        async fn exec(&self, _command: &str) -> Result<ssh::Output, ssh::Error> {
+            Ok(ssh::Output {
+                status: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+
+        async fn exec_within(
+            &self,
+            _command: &str,
+            _limit: Duration,
+        ) -> Result<ssh::Output, ssh::Error> {
+            Err(ssh::Error::NotSent {
+                why: "its last run on this machine has not ended".to_owned(),
+            })
+        }
+    }
+
+    /// Y-832, R-23: a command that was not sent learned nothing, so its check
+    /// is *unknown* and never *absent*. The check ends at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_command_that_was_not_sent_is_unknown() {
+        let started = Instant::now();
+        let checks = of(&HeldBack, "alacritty").await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        assert_eq!(check(&checks, REACHABLE).state, State::Present);
+        for name in BEHIND_SSH {
+            let behind = check(&checks, name);
+            assert_eq!(behind.state, State::Unknown, "{name}: {}", behind.detail);
+        }
+        let mic = check(&checks, MIC);
+        assert!(mic.detail.contains("was not sent"), "{}", mic.detail);
     }
 
     /// Finds no `claude` it can run, and one link in `/usr/local/bin` (Y-740).
