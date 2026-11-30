@@ -674,6 +674,45 @@ async fn a_healthy_machine_times_every_step_and_stays_under_the_target() -> Resu
     Ok(())
 }
 
+/// Y-832: a `gh` that never answers costs `provider-auth` its limit and no
+/// other check anything, and the connection it shares still answers. The far
+/// `gh` is not stopped (I-27), so the next check does not send it again: the
+/// machine keeps one such process, and not one for each check.
+#[tokio::test]
+async fn a_probe_that_hangs_is_unknown_and_the_check_still_ends() -> Result<()> {
+    let Some(lab) = Lab::start("hung")? else {
+        return Ok(());
+    };
+    lab.install("gh", "#!/bin/sh\nsleep 600\n").await?;
+
+    let (checks, took) = timed_of(&lab.ssh).await;
+    eprintln!("Y-832 a check with one hung probe ended in {took:?}");
+
+    assert_state(&checks, "reachable", State::Present);
+    assert_state(&checks, "provider-cli", State::Present);
+    assert_state(&checks, "provider-auth", State::Unknown);
+    let auth = look(&checks, "provider-auth");
+    assert!(auth.detail.contains("did not finish"), "{}", auth.detail);
+    assert!(
+        took >= doctor::PROBE_LIMIT && took < doctor::PROBE_LIMIT * 2,
+        "the check took {took:?}"
+    );
+
+    let after = lab.ssh.exec("true").await?;
+    assert!(after.success(), "the shared connection stopped answering");
+
+    let (again, took) = timed_of(&lab.ssh).await;
+    assert_state(&again, "provider-cli", State::Present);
+    assert_state(&again, "provider-auth", State::Unknown);
+    let auth = look(&again, "provider-auth");
+    assert!(auth.detail.contains("was not sent"), "{}", auth.detail);
+    assert!(took < doctor::PROBE_LIMIT, "the second check took {took:?}");
+    // The bracket keeps pgrep from finding the shell that runs it.
+    let left = lab.fixture.run("pgrep -f 'sleep 60[0]' | wc -l")?;
+    assert_eq!(left.trim(), "1", "the machine holds one hung `gh`");
+    Ok(())
+}
+
 /// Set only by [`the_sweep_asks_a_machine_no_workspace_names`] on the child it starts.
 const EXTRA_CHILD: &str = "YANTRA_TEST_DOCTOR_EXTRA_CHILD";
 

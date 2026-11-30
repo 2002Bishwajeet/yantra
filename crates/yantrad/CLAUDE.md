@@ -201,8 +201,10 @@ name and each online tailnet peer that the dashboard's `runsSessions` counts: yo
 macOS machines. A Windows, shared or tagged peer gets no check, because `presentOn` divides by
 this list and such a peer is never counted. Each machine asked pays fourteen checks every 30 s, on the same `ControlPersist` masters as the sessions sweep (Y-176). The
 candidates come from the last machines reading, so this adds no `tailscale` call. `Snapshot::checks`
-holds one report per machine with its own age, and `refresh::settle` is the one place a sweep
-lands. A failed sweep changes nothing there, and a machine the sweep skipped keeps its report. An
+holds one report per machine with its own age. **The sweep keeps each report when that machine
+answers** (Y-832), so a slow machine holds back no other report. `refresh::settle` is where a sweep
+ends: it records the sweep and keeps no report again, because a second keep would start each age
+again. A failed sweep drops nothing, and a machine the sweep skipped keeps its report. An
 `Ok` sweep drops a name that neither it nor a successful tailnet reading holds, because the `POST`
 below takes any name. Both `GET`s read `checks`, so a poll cannot turn a result into `never`. A
 report carries its own `age_seconds`, because a kept result for an offline machine can be old, and
@@ -210,9 +212,26 @@ the list's envelope carries the youngest. With nothing kept the list answers fro
 machine nothing has reached is a **404**, and asking a machine per *polled* request is the thing
 this shape refuses. It is memory, so a restart empties it and the next sweep fills it again (Y-044).
 
+**A sweep starts 30 s after the last start, or when the last sweep ends if it took longer**
+(Y-832). `doctor::PROBE_LIMIT` ends each command after the login at 10 s, and the login has
+`REACH_LIMIT`, 20 s. A machine that answers only its login ends its check at most 30 s later, so
+that sweep takes at most 50 s. A report is then at most that old plus the time of its own check, which
+is under 60 s for a machine that answers in its usual 2 to 3 s. The limit is for each command, so
+a probe that sends several slow commands can take longer.
+
+**A command that hangs is one process on its machine, not one for each sweep** (Y-832). The limit
+ends the wait and not the far command (I-27). `Ssh::exec_within` keeps the local `ssh` until the far
+command ends, and does not send that command to that machine again before then. Its check reads
+*unknown* and says the command was not sent. A pressed Check that asks at the same moment as a
+sweep can start a second one, and no more. While three commands of one machine are past the
+limit, that machine is sent no more, so a sweep and a pressed Check stay within sshd's default
+`MaxSessions` of 10. The list is memory. A restart of the daemon, or a connection that drops,
+forgets a command that still runs there, and the next sweep can start it once more.
+
 **The hub is checked at start, before the first sweep** (Y-830). New session hides a hub with no
-report, and a sweep settles only when its slowest machine answers. So `look_at_hub` runs before each
-sweep and asks the hub alone when `checks` holds nothing for it. The hub is the node that holds a
+report. So `look_at_hub` runs before each sweep and asks the hub alone when `checks` holds nothing
+for it. Since Y-832 the sweep keeps the hub's report when the hub answers, so this look gains
+little, and it stays. The hub is the node that holds a
 bound address, and the rule is `runsSessions` without `online`, as the web's is. The update unit
 ends in a restart, so an update takes the same path. The first readiness look waits for the first
 machines reading, at most 10 s, so the first sweep also knows the tailnet peers. Until the hub's

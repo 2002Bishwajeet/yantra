@@ -106,9 +106,15 @@ fn no_login_server(check: &'static str) -> Check {
 /// cost ServerAlive's 45 s on every sweep.
 const REACH_LIMIT: Duration = Duration::from_secs(20);
 
+/// The longest one command behind the login may take (Y-832). A whole check
+/// of yantra-box took 2.4 s and its slowest probe 1.4 s, so a healthy machine
+/// never reaches it.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(10);
+
 /// How many probes of one check run at the same time. sshd's default
 /// `MaxSessions` is 10, and past it ssh makes new logins without an error (R7).
-/// A sweep and a pressed Check on one machine make 4 + 4.
+/// A sweep and a pressed Check on one machine make 4 + 4, and `ssh.rs` sends
+/// nothing while 3 commands are past their limit.
 const AT_ONCE: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -170,16 +176,7 @@ pub async fn fleet(term: &str) -> Result<Vec<Report>, Error> {
 /// The daemon passes its tailnet candidates here (Y-579), which are candidates
 /// for the reason [`crate::sessions`] gives.
 pub async fn fleet_with(extra: &[String], term: &str) -> Result<Vec<Report>, Error> {
-    let mut machines: Vec<String> = workspace::list()?
-        .workspaces
-        .into_iter()
-        .map(|workspace| workspace.machine)
-        .collect();
-    machines.extend_from_slice(extra);
-    machines.sort();
-    machines.dedup();
-
-    let queries: Vec<_> = machines
+    let queries: Vec<_> = fleet_names(extra)?
         .into_iter()
         .map(|name| {
             let term = term.to_owned();
@@ -201,6 +198,21 @@ pub async fn fleet_with(extra: &[String], term: &str) -> Result<Vec<Report>, Err
     Ok(reports)
 }
 
+/// The machines [`fleet_with`] asks, in order: each one a workspace names, and
+/// `extra`. The daemon's sweep asks them itself, so it keeps each report when
+/// it is ready (Y-832).
+pub fn fleet_names(extra: &[String]) -> Result<Vec<String>, Error> {
+    let mut machines: Vec<String> = workspace::list()?
+        .workspaces
+        .into_iter()
+        .map(|workspace| workspace.machine)
+        .collect();
+    machines.extend_from_slice(extra);
+    machines.sort();
+    machines.dedup();
+    Ok(machines)
+}
+
 /// One machine, named the way a workspace names one (ADR-0009).
 ///
 /// Never fails: a connection that cannot even be built is a report of unknowns
@@ -212,7 +224,7 @@ pub async fn machine(name: &str, term: &str) -> Report {
         .and_then(|m| Ssh::new(m).map_err(|err| err.to_string()));
 
     let mut checks = match ssh {
-        Ok(ssh) => of_with(&ssh, term, Some(name)).await,
+        Ok(ssh) => Box::pin(of_with(&ssh, term, Some(name))).await,
         Err(reason) => nothing_asked(&format!("ssh could not be set up here: {reason}")),
     };
     if let Ok(dir) = identity::dir() {
@@ -250,8 +262,8 @@ pub async fn name_the_account(checks: &mut [Check], machine: &str, dir: &std::pa
 ///
 /// `term` is the terminal the caller is sitting at, which is what the terminfo
 /// check is about (I-36) — it is a property of the asker, not of the machine.
-pub async fn of<E: Exec>(exec: &E, term: &str) -> Vec<Check> {
-    of_with(exec, term, None).await
+pub async fn of<E: Exec + Sync>(exec: &E, term: &str) -> Vec<Check> {
+    Box::pin(of_with(exec, term, None)).await
 }
 
 /// [`of`], reusing `machine`'s recent `sudo -n` answer where there is one (see
@@ -259,7 +271,10 @@ pub async fn of<E: Exec>(exec: &E, term: &str) -> Vec<Check> {
 ///
 /// The probes run at the same time, so a check takes about as long as its
 /// slowest probe (Y-830). The report keeps its order.
-async fn of_with<E: Exec>(exec: &E, term: &str, machine: Option<&str>) -> Vec<Check> {
+///
+/// Each caller boxes this future. It is about 110 KiB, and an unboxed one put
+/// four copies on a test's stack and overflowed it (Y-832).
+async fn of_with<E: Exec + Sync>(exec: &E, term: &str, machine: Option<&str>) -> Vec<Check> {
     let gate = &Semaphore::new(AT_ONCE);
     // Alone and first: this command opens the ControlMaster, so the probes
     // below never race to make one.
@@ -277,6 +292,8 @@ async fn of_with<E: Exec>(exec: &E, term: &str, machine: Option<&str>) -> Vec<Ch
         return checks;
     }
 
+    // The login above keeps `REACH_LIMIT`. Each command after it has this one.
+    let exec = &Limited(exec);
     let chain = async {
         let ((tmux, found_tmux), (agent_cli, found_claude), (provider_cli, providers), os) = tokio::join!(
             timed(gate, tmux(exec)),
@@ -342,6 +359,17 @@ async fn of_with<E: Exec>(exec: &E, term: &str, machine: Option<&str>) -> Vec<Ch
         no_sudo,
         heartbeat(),
     ]
+}
+
+/// Stops waiting for each command at [`PROBE_LIMIT`], so a probe that hangs
+/// reads *unknown* and the check still ends (Y-832). The far command is not
+/// stopped (I-27), so [`Ssh`] does not send it again until it ends there.
+struct Limited<'a, E>(&'a E);
+
+impl<E: Exec + Sync> Exec for Limited<'_, E> {
+    async fn exec(&self, command: &str) -> Result<ssh::Output, ssh::Error> {
+        self.0.exec_within(command, PROBE_LIMIT).await
+    }
 }
 
 /// Runs `step` with one of `gate`'s permits. The gate is never closed, so the
@@ -1687,8 +1715,8 @@ mod tests {
         assert_eq!(took(&checks, HEARTBEAT), None);
     }
 
-    /// Every command takes a second and the mic probe ten. It counts the
-    /// commands in flight.
+    /// Every command takes a second and the mic probe eight, which is under
+    /// `PROBE_LIMIT`. It counts the commands in flight.
     #[derive(Default)]
     struct Slow {
         in_flight: AtomicUsize,
@@ -1700,7 +1728,7 @@ mod tests {
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
             let slow = command == mic_probe();
-            tokio::time::sleep(Duration::from_secs(if slow { 10 } else { 1 })).await;
+            tokio::time::sleep(Duration::from_secs(if slow { 8 } else { 1 })).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             Ok(ssh::Output {
                 status: 0,
@@ -1710,7 +1738,7 @@ mod tests {
         }
     }
 
-    /// Y-830: in turn this check takes 24 s. The login takes one second and
+    /// Y-830: in turn this check takes 22 s. The login takes one second and
     /// the mic probe waits one turn for a permit.
     #[tokio::test(start_paused = true)]
     async fn a_check_takes_about_as_long_as_its_slowest_probe() {
@@ -1718,7 +1746,7 @@ mod tests {
         let started = Instant::now();
         of(&machine, "alacritty").await;
         let took = started.elapsed();
-        assert!(took < Duration::from_secs(13), "{took:?}");
+        assert!(took < Duration::from_secs(11), "{took:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1734,7 +1762,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_probe_that_waited_for_a_permit_does_not_count_the_wait() {
         let checks = of(&Slow::default(), "alacritty").await;
-        assert_eq!(took(&checks, MIC), Some(10_000));
+        assert_eq!(took(&checks, MIC), Some(8_000));
         assert_eq!(took(&checks, NO_SUDO), Some(1_000));
     }
 
@@ -1761,6 +1789,104 @@ mod tests {
                 (HEARTBEAT, State::Unknown),
             ]
         );
+    }
+
+    /// Finds everything at once, except a command the predicate picks, which
+    /// never answers.
+    struct Stuck(fn(&str) -> bool);
+
+    impl Exec for Stuck {
+        async fn exec(&self, command: &str) -> Result<ssh::Output, ssh::Error> {
+            if (self.0)(command) {
+                std::future::pending::<()>().await;
+            }
+            let found = Answers {
+                status: 0,
+                stdout: "/usr/bin/found\n",
+            };
+            found.exec(command).await
+        }
+    }
+
+    /// Y-832: one probe that hangs costs the check `PROBE_LIMIT` and its own
+    /// answer. R-23: that answer is *unknown*, because nothing was learned.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_never_answers_ends_at_the_limit_and_is_unknown() {
+        let machine = Stuck(|command| command == mic_probe());
+        let started = Instant::now();
+        let checks = of(&machine, "alacritty").await;
+        let took = started.elapsed();
+        assert!(took < PROBE_LIMIT + Duration::from_secs(1), "{took:?}");
+
+        let mic = check(&checks, MIC);
+        assert_eq!(mic.state, State::Unknown, "{}", mic.detail);
+        assert!(
+            mic.detail
+                .contains(&format!("did not finish within {}s", PROBE_LIMIT.as_secs())),
+            "{}",
+            mic.detail
+        );
+        assert_eq!(mic.took_ms, Some(PROBE_LIMIT.as_millis() as u64));
+        assert_eq!(check(&checks, GIT).state, State::Present);
+    }
+
+    /// Y-832: the worst machine answers its login and nothing more. With an
+    /// `Exec` that only stops waiting, its check still ends, in three turns
+    /// of `AT_ONCE` probes, and R-23 holds for every check behind ssh.
+    #[tokio::test(start_paused = true)]
+    async fn a_machine_that_answers_only_its_login_ends_in_three_limits() {
+        let machine = Stuck(|command| command != "true");
+        let started = Instant::now();
+        let checks = of(&machine, "alacritty").await;
+        let took = started.elapsed();
+        assert!(took < PROBE_LIMIT * 3 + Duration::from_secs(1), "{took:?}");
+
+        assert_eq!(check(&checks, REACHABLE).state, State::Present);
+        for name in BEHIND_SSH {
+            let behind = check(&checks, name);
+            assert_eq!(behind.state, State::Unknown, "{name}: {}", behind.detail);
+        }
+    }
+
+    /// Answers its login, and refuses each command after it as `Ssh` does
+    /// while an earlier run has not ended.
+    struct HeldBack;
+
+    impl Exec for HeldBack {
+        async fn exec(&self, _command: &str) -> Result<ssh::Output, ssh::Error> {
+            Ok(ssh::Output {
+                status: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+
+        async fn exec_within(
+            &self,
+            _command: &str,
+            _limit: Duration,
+        ) -> Result<ssh::Output, ssh::Error> {
+            Err(ssh::Error::NotSent {
+                why: "its last run on this machine has not ended".to_owned(),
+            })
+        }
+    }
+
+    /// Y-832, R-23: a command that was not sent learned nothing, so its check
+    /// is *unknown* and never *absent*. The check ends at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_command_that_was_not_sent_is_unknown() {
+        let started = Instant::now();
+        let checks = of(&HeldBack, "alacritty").await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        assert_eq!(check(&checks, REACHABLE).state, State::Present);
+        for name in BEHIND_SSH {
+            let behind = check(&checks, name);
+            assert_eq!(behind.state, State::Unknown, "{name}: {}", behind.detail);
+        }
+        let mic = check(&checks, MIC);
+        assert!(mic.detail.contains("was not sent"), "{}", mic.detail);
     }
 
     /// Finds no `claude` it can run, and one link in `/usr/local/bin` (Y-740).
