@@ -1893,6 +1893,9 @@ pub(crate) mod tests {
             machines: Some(Arc::new(Reading::new(Ok(machines)))),
             ..Snapshot::default()
         };
+        for report in &reports {
+            snapshot.keep(report.clone());
+        }
         crate::refresh::settle(&mut snapshot, Reading::new(Ok(reports)));
         let fleet = holding(snapshot);
         let mut held = fleet.beats.write().await;
@@ -2157,6 +2160,7 @@ pub(crate) mod tests {
                 )])))),
                 ..Snapshot::default()
             };
+            snapshot.keep(checked("pi"));
             crate::refresh::settle(&mut snapshot, Reading::new(Ok(vec![checked("pi")])));
             if let Some(sweep) = later {
                 crate::refresh::settle(&mut snapshot, sweep);

@@ -674,6 +674,34 @@ async fn a_healthy_machine_times_every_step_and_stays_under_the_target() -> Resu
     Ok(())
 }
 
+/// Y-832: a `gh` that never answers costs `provider-auth` its limit and no
+/// other check anything. The limit kills the local `ssh`, and the connection
+/// it shared still answers.
+#[tokio::test]
+async fn a_probe_that_hangs_is_unknown_and_the_check_still_ends() -> Result<()> {
+    let Some(lab) = Lab::start("hung")? else {
+        return Ok(());
+    };
+    lab.install("gh", "#!/bin/sh\nsleep 600\n").await?;
+
+    let (checks, took) = timed_of(&lab.ssh).await;
+    eprintln!("Y-832 a check with one hung probe ended in {took:?}");
+
+    assert_state(&checks, "reachable", State::Present);
+    assert_state(&checks, "provider-cli", State::Present);
+    assert_state(&checks, "provider-auth", State::Unknown);
+    let auth = look(&checks, "provider-auth");
+    assert!(auth.detail.contains("did not finish"), "{}", auth.detail);
+    assert!(
+        took >= doctor::PROBE_LIMIT && took < doctor::PROBE_LIMIT * 2,
+        "the check took {took:?}"
+    );
+
+    let after = lab.ssh.exec("true").await?;
+    assert!(after.success(), "the shared connection stopped answering");
+    Ok(())
+}
+
 /// Set only by [`the_sweep_asks_a_machine_no_workspace_names`] on the child it starts.
 const EXTRA_CHILD: &str = "YANTRA_TEST_DOCTOR_EXTRA_CHILD";
 

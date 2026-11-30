@@ -3,12 +3,14 @@
 //! Nothing here awaits ssh on behalf of a request: the tasks below look on
 //! their own schedule and write into the snapshot, and a handler reads memory.
 
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::RwLock;
+use tokio::time::{Interval, MissedTickBehavior};
 use yantra_core::attention::Forge;
 use yantra_core::github::{self, Github};
 use yantra_core::inventory::{Inventory, MachineInfo, Os, Ownership};
@@ -142,10 +144,11 @@ pub fn spawn<I: Inventory + Send + Sync + 'static>(
     tokio::spawn(async move {
         // The hub and the tailnet peers come from the first machines reading.
         let _ = tokio::time::timeout(FIRST_MACHINES, first_machines.notified()).await;
+        let mut sweeps = sweep_starts();
         loop {
+            sweeps.tick().await;
             look_at_hub(&readiness, &facts.listening_on).await;
             look_at_readiness(&readiness).await;
-            tokio::time::sleep(EVERY).await;
         }
     });
 
@@ -234,6 +237,15 @@ pub fn spawn<I: Inventory + Send + Sync + 'static>(
             tick_or_change(&grant, backoff.next(unreachable)).await;
         }
     });
+}
+
+/// When each readiness sweep starts: `EVERY` after the last start, or when the
+/// last sweep ends if it took longer (Y-832). A sleep after each sweep added
+/// the slowest machine's time to every machine's age.
+fn sweep_starts() -> Interval {
+    let mut starts = tokio::time::interval(EVERY);
+    starts.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    starts
 }
 
 async fn tick_or_change(grant: &Grant, wait: Duration) {
@@ -344,13 +356,51 @@ async fn look_at_sessions(model: &Model, chats: &crate::chat::Registry) {
 /// peers come from the last machines reading, so this adds no `tailscale` call.
 pub(crate) async fn look_at_readiness(model: &Model) {
     let peers = candidates(&*model.read().await);
-    let reading = Reading::new(doctor::fleet_with(&peers, crate::write::term()).await);
-    settle(&mut *model.write().await, reading);
+    let ask = |name: String| async move { doctor::machine(&name, crate::write::term()).await };
+    let swept = match doctor::fleet_names(&peers) {
+        Ok(machines) => sweep(model, machines, ask).await,
+        Err(err) => Err(err),
+    };
+    settle(&mut *model.write().await, Reading::new(swept));
+}
+
+/// Asks every machine at the same time and keeps each report when it is
+/// ready, so a slow machine holds back no other machine's report (Y-832).
+async fn sweep<A>(
+    model: &Model,
+    machines: Vec<String>,
+    ask: impl Fn(String) -> A,
+) -> Result<Vec<doctor::Report>, doctor::Error>
+where
+    A: Future<Output = doctor::Report> + Send + 'static,
+{
+    let asked: Vec<_> = machines
+        .into_iter()
+        .map(|name| {
+            let (model, answer) = (model.clone(), ask(name.clone()));
+            let kept = tokio::spawn(async move {
+                let report = answer.await;
+                model.write().await.keep(report.clone());
+                report
+            });
+            (name, kept)
+        })
+        .collect();
+
+    let mut reports = Vec::with_capacity(asked.len());
+    for (machine, kept) in asked {
+        reports.push(kept.await.map_err(|joined| doctor::Error::Interrupted {
+            machine,
+            reason: joined.to_string(),
+        })?);
+    }
+    Ok(reports)
 }
 
 /// Y-830: a restart empties the kept checks, and New session hides a hub that
-/// has none. The sweep settles only when its slowest machine answers, so the
-/// hub is asked alone and first. A hub that has a check is left to the sweep.
+/// has none. So the hub is asked alone and first. Since Y-832 the sweep keeps
+/// each report when it is ready, so this look gains little, and it stays. A
+/// hub that has a check is left to the sweep.
 ///
 /// The rule is [`counted`] and not `online`, because the web offers the hub by
 /// that rule too.
@@ -390,16 +440,14 @@ fn candidates(snapshot: &Snapshot) -> Vec<String> {
         .collect()
 }
 
-/// A sweep's reading lands here. A failed sweep says nothing about any machine,
-/// so it changes no kept check. An `Ok` sweep drops only a name that neither it
-/// nor the tailnet holds: `POST …/readiness` takes any name, so the map would
-/// otherwise grow without limit. No tailnet reading means nothing is known to
-/// be gone.
+/// A sweep's end lands here. [`sweep`] has kept each report already, and a
+/// second keep would give each one the age of the slowest machine's answer
+/// (Y-832). A failed sweep drops nothing. An `Ok` sweep drops only a name that
+/// neither it nor the tailnet holds: `POST …/readiness` takes any name, so the
+/// map would otherwise grow without limit. No tailnet reading means nothing is
+/// known to be gone.
 pub(crate) fn settle(snapshot: &mut Snapshot, reading: Readiness) {
     if let Ok(reports) = reading.value() {
-        for report in reports {
-            snapshot.keep(report.clone());
-        }
         let tailnet = snapshot.machines.as_deref().map(Reading::value);
         if let Some(Ok(tailnet)) = tailnet {
             snapshot.checks.retain(|name, _| {
@@ -886,7 +934,7 @@ mod tests {
     #[test]
     fn a_failed_sweep_keeps_every_result_and_is_still_recorded() {
         let mut snapshot = on_the_tailnet(vec![machine("pi")]);
-        settle(&mut snapshot, Reading::new(Ok(vec![report("pi", "old")])));
+        snapshot.keep(report("pi", "old"));
 
         settle(&mut snapshot, failed_sweep());
 
@@ -895,12 +943,107 @@ mod tests {
         assert!(last.value().is_err());
     }
 
-    #[test]
-    fn a_sweep_that_answered_replaces_the_report_the_machine_had() {
-        let mut snapshot = on_the_tailnet(vec![machine("pi")]);
-        settle(&mut snapshot, Reading::new(Ok(vec![report("pi", "old")])));
-        settle(&mut snapshot, Reading::new(Ok(vec![report("pi", "new")])));
-        assert_eq!(detail(&snapshot, "pi"), "new");
+    #[tokio::test]
+    async fn a_sweep_that_answered_replaces_the_report_the_machine_had() {
+        let model = Model::new(RwLock::new(on_the_tailnet(vec![machine("pi")])));
+        for said in ["old", "new"] {
+            let swept = sweep(&model, vec!["pi".to_owned()], |name| async move {
+                report(&name, said)
+            })
+            .await;
+            settle(&mut *model.write().await, Reading::new(swept));
+        }
+        assert_eq!(detail(&*model.read().await, "pi"), "new");
+    }
+
+    /// Answers as a healthy machine does, except the mic probe, which never
+    /// answers.
+    struct HungMic;
+
+    impl yantra_core::ssh::Exec for HungMic {
+        async fn exec(
+            &self,
+            command: &str,
+        ) -> Result<yantra_core::ssh::Output, yantra_core::ssh::Error> {
+            if command.contains("pactl") {
+                std::future::pending::<()>().await;
+            }
+            Ok(yantra_core::ssh::Output {
+                status: 0,
+                stdout: b"/usr/bin/found\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    /// Y-832's done condition: a machine with a hung probe holds back no other
+    /// report, its own report ends at the probe limit, and the sweep's end
+    /// does not make the first reports look new.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_machine_holds_back_no_other_report() {
+        let names = ["hung", "mac", "pi"];
+        let model = Model::new(RwLock::new(on_the_tailnet(
+            names.into_iter().map(machine).collect(),
+        )));
+        let started = tokio::time::Instant::now();
+        let sweeping = model.clone();
+        let swept = tokio::spawn(async move {
+            let ask = |name: String| async move {
+                if name == "hung" {
+                    let checks = doctor::of(&HungMic, "alacritty").await;
+                    return doctor::Report {
+                        machine: name,
+                        checks,
+                    };
+                }
+                report(&name, "answered")
+            };
+            let swept = sweep(&sweeping, names.map(str::to_owned).to_vec(), ask).await;
+            settle(&mut *sweeping.write().await, Reading::new(swept));
+        });
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let first = {
+            let snapshot = model.read().await;
+            assert!(snapshot.checks.contains_key("pi"));
+            assert!(!snapshot.checks.contains_key("hung"));
+            assert!(snapshot.readiness.is_none(), "the sweep has not ended");
+            snapshot.checks["mac"].clone()
+        };
+
+        swept.await.expect("the sweep ends");
+        assert!(started.elapsed() < EVERY, "{:?}", started.elapsed());
+        let snapshot = model.read().await;
+        let mic = snapshot.checks["hung"]
+            .value()
+            .checks
+            .iter()
+            .find(|check| check.check == "mic")
+            .expect("a mic check");
+        assert_eq!(mic.state, doctor::State::Unknown, "{}", mic.detail);
+        let recorded = snapshot.readiness.as_ref().expect("the sweep was recorded");
+        assert_eq!(recorded.value().as_ref().expect("it answered").len(), 3);
+        assert!(
+            Arc::ptr_eq(&first, &snapshot.checks["mac"]),
+            "the end of the sweep kept mac again, so its age started again"
+        );
+    }
+
+    /// Y-832: a sweep starts `EVERY` after the last start. A sweep that took
+    /// longer is followed at once, and the next start is `EVERY` after that.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_sweep_does_not_add_its_time_to_the_period() {
+        let mut sweeps = sweep_starts();
+        let began = tokio::time::Instant::now();
+        let mut starts = Vec::new();
+        for took in [5, 40, 5] {
+            sweeps.tick().await;
+            starts.push(began.elapsed().as_secs());
+            tokio::time::sleep(Duration::from_secs(took)).await;
+        }
+        sweeps.tick().await;
+        starts.push(began.elapsed().as_secs());
+        assert_eq!(starts, [0, 30, 70, 100]);
     }
 
     /// `POST …/readiness` takes any name, so this is what bounds the map.
@@ -908,6 +1051,7 @@ mod tests {
     fn a_name_gone_from_the_tailnet_and_the_sweep_is_dropped() {
         let mut snapshot = on_the_tailnet(vec![machine("pi")]);
         snapshot.keep(report("typo", "eleven unknowns"));
+        snapshot.keep(report("pi", "new"));
 
         settle(&mut snapshot, Reading::new(Ok(vec![report("pi", "new")])));
 

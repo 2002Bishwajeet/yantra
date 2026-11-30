@@ -279,6 +279,11 @@ pub enum Error {
 
     #[error("could not forget the recorded host key: {said}")]
     Forget { said: String },
+
+    /// The caller stopped waiting, which ends the local `ssh` only: the far
+    /// command may still run (I-27).
+    #[error("the command did not finish within {seconds}s")]
+    TimedOut { seconds: u64 },
 }
 
 /// The seam the layers above are tested against (§B2). Implementations of this
