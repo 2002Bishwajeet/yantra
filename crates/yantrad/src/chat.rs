@@ -80,6 +80,12 @@
 //! in order. A Claude turn may read that directory, and `thread::remove`
 //! deletes it with the thread. The daemon writes nothing of it to disk.
 //!
+//! **A guest watches through [`watch`]** ([ADR-0048] decision 4, Y-842): the
+//! same socket loop behind a [`Watcher`], which hears a ping and nothing
+//! else, and which sends the daemon's own words with no machine, account or
+//! command. A guest socket is not somebody attached, so a request that only a
+//! guest sees still notifies the owner.
+//!
 //! **An upgrade is a `GET`**, so [`allowed`] is called by name before it, as
 //! in [`crate::terminal`]. Q5 holds: the socket's lifecycle is logged, and not
 //! one word of a prompt, a reply or a tool's output is.
@@ -89,6 +95,7 @@
 //! [ADR-0035]: ../../../docs/adr/0035-a-chat-turn-outlives-its-ssh-pipe.md
 //! [ADR-0041]: ../../../docs/adr/0041-a-claude-keeper-holds-the-thread.md
 //! [ADR-0046]: ../../../docs/adr/0046-the-owner-types-sudo-in-an-owner-terminal.md
+//! [ADR-0048]: ../../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -144,6 +151,8 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(60);
 const CLAUDE_NOT_LOGGED_IN: &str = "Not logged in";
 /// The largest image a frame carries, above a 10 MB screenshot.
 const IMAGE_LIMIT: usize = 16 * 1024 * 1024;
+/// A guest sends pings, so its socket takes no frame near an image's size.
+const GUEST_FRAME: usize = 1024;
 /// How long one image may take to land. Meanwhile no frame is read.
 const PUT_WITHIN: Duration = Duration::from_secs(60);
 /// How long the socket's close waits for its images to be removed.
@@ -249,15 +258,72 @@ fn served<M: Machine>(
                 let _ = socket.say(&failure(Kind::Unreachable, said)).await;
             }
         }
-        // A close frame is how the browser tells an end the daemon chose from
-        // a dropped network, which it reopens.
-        let _ = socket.send(Message::Close(None)).await;
-        let _ = tokio::time::timeout(CLEAR_WITHIN, async {
-            while let Some(Ok(_)) = socket.recv().await {}
-        })
-        .await;
+        close(&mut socket).await;
         tracing::info!("chat {name} ended");
     })
+}
+
+/// A close frame is how the browser tells an end the daemon chose from a
+/// dropped network, which it reopens.
+async fn close(socket: &mut WebSocket) {
+    let _ = socket.send(Message::Close(None)).await;
+    let _ = tokio::time::timeout(CLEAR_WITHIN, async {
+        while let Some(Ok(_)) = socket.recv().await {}
+    })
+    .await;
+}
+
+/// Upgrades to a guest's view of `thread`, until `ended` says its lease is
+/// over (ADR-0048 decision 4). The thread is the lease's, and the query gives
+/// only `?after=`.
+pub(crate) fn watch(
+    upgrade: WebSocketUpgrade,
+    registry: Registry,
+    thread: room::Thread,
+    uri: &Uri,
+    ended: impl Future<Output = ()> + Send + 'static,
+) -> Response {
+    let after = read_query(uri).after;
+    upgrade
+        .max_message_size(GUEST_FRAME)
+        .max_frame_size(GUEST_FRAME)
+        .on_upgrade(move |mut socket| async move {
+            match Fleet::of(&thread.workspace, registry) {
+                Ok(machine) => {
+                    watching(Arc::new(machine), &thread, after, ended, &mut socket).await;
+                }
+                Err(said) => {
+                    tracing::warn!("chat {}: {said}", thread.workspace);
+                    let _ = Watcher(&mut socket)
+                        .say(&failure(Kind::Unreachable, said))
+                        .await;
+                }
+            }
+            close(&mut socket).await;
+        })
+}
+
+/// One guest socket on any machine and peer, from the attach to the close or
+/// the lease's end. The turn runs on.
+async fn watching<M: Machine, P: Peer>(
+    machine: Arc<M>,
+    thread: &room::Thread,
+    after: Option<String>,
+    ended: impl Future<Output = ()>,
+    peer: &mut P,
+) {
+    let _seat = machine
+        .registry()
+        .guest(format!("chat/{}/{}", thread.workspace, thread.thread));
+    let query = ChatQuery {
+        thread: Some(thread.thread.clone()),
+        after,
+    };
+    let mut guest = Watcher(peer);
+    tokio::select! {
+        () = converse(machine, &thread.workspace, query, &mut guest) => {}
+        () = ended => tracing::info!("chat {}: a guest's visit ended", thread.workspace),
+    }
 }
 
 /// tungstenite's own limits are 64 MiB a message and 16 MiB a frame.
@@ -541,7 +607,7 @@ struct Login {
     command: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Kind {
     /// `?thread=` names no thread of this workspace.
@@ -1648,6 +1714,26 @@ struct Held {
     /// Keeper sessions whose workspace or thread is gone, already warned
     /// about. A refresh pass still looks at each.
     gone: HashSet<String>,
+    /// How many guest sockets are on each thread (ADR-0048 decision 4).
+    guests: HashMap<String, usize>,
+}
+
+/// One guest socket on a thread, counted until it drops.
+struct Seat {
+    held: Arc<Mutex<Held>>,
+    id: String,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(guests) = held.guests.get_mut(&self.id) {
+            *guests -= 1;
+            if *guests == 0 {
+                held.guests.remove(&self.id);
+            }
+        }
+    }
 }
 
 /// A room prompt held for a thread's next turn.
@@ -1979,6 +2065,24 @@ impl Registry {
         (held.queued.remove(&live.id).unwrap_or_default(), next)
     }
 
+    /// Counts a guest socket on thread `id` until the seat drops.
+    fn guest(&self, id: String) -> Seat {
+        *self.lock().guests.entry(id.clone()).or_default() += 1;
+        Seat {
+            held: Arc::clone(&self.held),
+            id,
+        }
+    }
+
+    /// Whether the owner has a socket on `live`. A guest's socket is not one,
+    /// so a request that only a guest sees still notifies the owner. A guest
+    /// counts from its upgrade, before it subscribes, so the error is one
+    /// notification too many.
+    fn watched(&self, live: &Live) -> bool {
+        let guests = self.lock().guests.get(&live.id).copied().unwrap_or(0);
+        live.sockets() > guests
+    }
+
     fn wait(&self, workspace: &str, thread: &str, phase: Phase) {
         if let Some(waits) = &self.waits {
             let _ = waits.send(Wait::new(workspace, thread, phase));
@@ -2218,12 +2322,12 @@ impl Live {
         true
     }
 
-    /// Whether any socket is attached.
-    fn watched(&self) -> bool {
+    /// How many sockets are attached, a guest's too.
+    fn sockets(&self) -> usize {
         self.lock()
             .sender
             .as_ref()
-            .is_some_and(|sender| sender.receiver_count() > 0)
+            .map_or(0, broadcast::Sender::receiver_count)
     }
 
     /// Sends `frame` to every socket. An event's cursor moves `last`, under
@@ -2421,6 +2525,72 @@ impl Peer for WebSocket {
     async fn ping(&mut self) -> bool {
         self.send(Message::Ping(Bytes::new())).await.is_ok()
     }
+}
+
+/// A guest's end of the socket (ADR-0048 decision 4). It hears a ping and
+/// nothing else, so a guest starts, answers, stops and reverts nothing. The
+/// daemon's own words reach it through [`for_guest`].
+struct Watcher<'a, P>(&'a mut P);
+
+impl<P: Peer> Peer for Watcher<'_, P> {
+    async fn hear(&mut self) -> Option<Heard> {
+        loop {
+            match self.0.hear().await? {
+                Heard::Pong => return Some(Heard::Pong),
+                Heard::Text(text) if matches!(serde_json::from_str(&text), Ok(Frame::Ping)) => {
+                    return Some(Heard::Text(text));
+                }
+                // Dropped with no reply, so the answer says nothing of the thread.
+                Heard::Text(_) | Heard::Binary(_) => {}
+            }
+        }
+    }
+
+    async fn say_text(&mut self, text: String) -> bool {
+        self.0.say_text(for_guest(text)).await
+    }
+
+    async fn ping(&mut self) -> bool {
+        self.0.ping().await
+    }
+}
+
+/// A frame as a guest may read it. A [`Failure`] keeps its kind and gets a
+/// fixed text, because `said` is ssh's or git's and a login names the machine,
+/// the account and a command. A turn's end loses its `message`, which is
+/// ssh's or the harness's. What the agent wrote is the session and stays.
+fn for_guest(text: String) -> String {
+    #[derive(Deserialize)]
+    struct Told {
+        kind: Kind,
+    }
+    if text.starts_with(r#"{"type":"error""#) {
+        let kind = serde_json::from_str(&text).map_or(Kind::Unreachable, |told: Told| told.kind);
+        let (kind, said) = match kind {
+            Kind::UnknownThread => (kind, "this session is gone"),
+            Kind::Unreachable => (kind, "the session cannot be reached now"),
+            // The page draws a login from fields a guest does not get.
+            Kind::NotLoggedIn => (
+                Kind::Unreachable,
+                "the agent is not logged in, and only the owner can log it in",
+            ),
+            Kind::Busy => (kind, "a turn is running"),
+            Kind::BadFrame => (kind, "a guest watches and sends nothing"),
+            Kind::Checkpoint => (kind, "the turn's changes could not be kept"),
+            Kind::Diff => (kind, "the changes could not be read"),
+            Kind::StopTask => (kind, "a background task could not be stopped"),
+        };
+        return serde_json::json!({"type": "error", "kind": kind, "said": said}).to_string();
+    }
+    if text.contains(r#""type":"turn.completed""#)
+        && let Ok(mut event) = serde_json::from_str::<serde_json::Value>(&text)
+        && event["type"] == "turn.completed"
+        && let Some(payload) = event["payload"].as_object_mut()
+        && payload.remove("message").is_some()
+    {
+        return event.to_string();
+    }
+    text
 }
 
 /// The thread a socket is on.
@@ -3970,7 +4140,7 @@ async fn keep_claude<M: Machine>(
                                 ),
                             }
                         }
-                        if !live.watched() {
+                        if !machine.registry().watched(&live) {
                             machine
                                 .registry()
                                 .wait(&name, &thread, Phase::WaitingForApproval);
@@ -4283,7 +4453,7 @@ async fn claude_turn_ended<M: Machine>(
     failed: bool,
 ) {
     checkpointed(machine, name, place, failed, live).await;
-    if !live.watched() {
+    if !machine.registry().watched(live) {
         machine
             .registry()
             .wait(name, thread::name(place), Phase::Completed);
@@ -4508,7 +4678,7 @@ async fn keep_acp<M: Machine>(
                                 ),
                             }
                         }
-                        if !live.watched() {
+                        if !machine.registry().watched(&live) {
                             machine
                                 .registry()
                                 .wait(&name, &thread, Phase::WaitingForApproval);
@@ -4561,7 +4731,10 @@ async fn keep_acp<M: Machine>(
                 }
             }
             Step::Idle => {
-                if !live.busy() && !live.watched() && quiet_since.elapsed() >= IDLE {
+                if !live.busy()
+                    && !machine.registry().watched(&live)
+                    && quiet_since.elapsed() >= IDLE
+                {
                     tracing::info!("chat {name}: the thread is idle, so its agent stops");
                     close_agent(machine.as_ref(), &name, &place, &live, &mut kill_at).await;
                     // A close that failed takes the turns held while it ran.
@@ -10709,5 +10882,338 @@ mod tests {
         assert_eq!(tab.next().await["type"], "thread.started");
         no_queue(&mut tab).await;
         assert!(tab.quiet().await);
+    }
+
+    /// A guest's tab on [`THREAD`], whose visit lasts until `ended`.
+    fn watch_until(
+        script: Arc<Script>,
+        ended: impl Future<Output = ()> + Send + 'static,
+    ) -> (Tab, tokio::task::JoinHandle<()>) {
+        let (send, from) = mpsc::unbounded_channel();
+        let pong = Some(send.downgrade());
+        let (to, heard) = mpsc::unbounded_channel();
+        let watched = tokio::spawn(async move {
+            let mut browser = Browser {
+                from,
+                to,
+                held: None,
+                pings: Arc::default(),
+                pong,
+            };
+            let thread = room::Thread {
+                workspace: "web".to_owned(),
+                thread: THREAD.to_owned(),
+            };
+            watching(script, &thread, None, ended, &mut browser).await;
+        });
+        let tab = Tab {
+            send: Some(send),
+            heard,
+        };
+        (tab, watched)
+    }
+
+    fn watch_as_guest(script: Arc<Script>) -> (Tab, tokio::task::JoinHandle<()>) {
+        watch_until(script, std::future::pending())
+    }
+
+    async fn over(socket: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(Duration::from_secs(5), socket)
+            .await
+            .expect("the socket's task ends")
+            .expect("it did not panic");
+    }
+
+    /// ADR-0048 decision 4: a guest sees the thread's timeline, the past and
+    /// then the live turn.
+    #[tokio::test]
+    async fn a_guest_attach_replays_the_thread_and_then_follows_it_live() {
+        let entry = |who, text: &str| logs::Entry {
+            who,
+            at: None,
+            text: text.to_owned(),
+            tools: vec![],
+        };
+        let script = Arc::new(Script {
+            threads: vec![place()],
+            history: vec![entry(Who::User, "hello"), entry(Who::Assistant, "hi there")],
+            ..Script::default()
+        });
+        let (mut guest, _watched) = watch_as_guest(Arc::clone(&script));
+        assert_eq!(
+            guest.next().await["payload"],
+            json!({"thread": THREAD, "harness": "claude"})
+        );
+        assert_eq!(guest.next().await["payload"]["delta"], "hello");
+        assert_eq!(guest.next().await["payload"]["delta"], "hi there");
+        no_queue(&mut guest).await;
+
+        let (mut owner, _served) = connect(Arc::clone(&script), Some(THREAD));
+        through(&mut owner, "queue").await;
+        owner.send(json!({"type": "turn", "text": "again"}));
+        assert_eq!(
+            guest.next().await["payload"],
+            json!({"streamKind": "user_text", "delta": "again", "itemId": "user:1:1"})
+        );
+        let mut claude = script.claude().await;
+        claude.heard().await.expect("the prompt");
+        claude
+            .say(json!({"type": "system", "subtype": "init"}))
+            .await;
+        assert_eq!(guest.next().await["type"], "turn.started");
+        claude.say(ended()).await;
+        let end = guest.next().await;
+        assert_eq!(end["type"], "turn.completed", "{end}");
+        assert_eq!(end["payload"]["state"], "completed", "{end}");
+    }
+
+    /// ADR-0048 decisions 4 and 7: a guest starts no turn, answers no
+    /// request, stops nothing, reverts nothing and sends no image.
+    #[tokio::test]
+    async fn a_guest_writes_nothing_and_a_ping_gets_the_only_reply() {
+        let script = Arc::new(Script {
+            threads: vec![place()],
+            ..Script::default()
+        });
+        let (mut owner, mut claude) = a_claude_turn_in(&script, None).await;
+        claude.say(a_command("r1")).await;
+        assert_eq!(owner.next().await["type"], "request.opened");
+
+        let (mut guest, _watched) = watch_as_guest(Arc::clone(&script));
+        let replayed = through(&mut guest, "queue").await;
+        assert!(
+            replayed
+                .iter()
+                .any(|frame| frame["payload"]["requestId"] == "r1"),
+            "the guest sees the request: {replayed:?}"
+        );
+
+        for frame in [
+            json!({"type": "turn", "text": "delete it all"}),
+            json!({"type": "answer", "requestId": "r1", "decision": "accept"}),
+            json!({"type": "cancel"}),
+            json!({"type": "revert", "turn": 0}),
+            json!({"type": "diff"}),
+            json!({"type": "stopTask", "taskId": "t1"}),
+            json!({"type": "stopAll"}),
+            json!({"type": "shout"}),
+        ] {
+            guest.send(frame);
+        }
+        guest.send_image(png(64));
+        assert_eq!(
+            guest.next_after(json!({"type": "ping"})).await,
+            json!({"type": "pong"}),
+            "the frames before the ping got no reply"
+        );
+        assert!(guest.quiet().await);
+
+        assert!(owner.quiet().await, "no queue, no answer and no end");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "no answer and no interrupt reached Claude"
+        );
+        assert!(script.registry.queue_of(&place().id).texts.is_empty());
+        assert!(lock(&script.reverted).is_empty());
+        assert!(lock(&script.put).is_empty());
+        assert!(
+            script
+                .registry
+                .live(&place().id)
+                .is_some_and(|live| live.busy()),
+            "the turn runs on"
+        );
+
+        owner.send(json!({"type": "answer", "requestId": "r1", "decision": "accept"}));
+        let answer = claude.heard().await.expect("the owner's answer");
+        assert_eq!(answer["response"]["response"]["behavior"], "allow");
+        assert_eq!(guest.next().await["payload"]["decision"], "accept");
+    }
+
+    /// ADR-0048 decision 4: no machine name. ssh's and git's words, and a
+    /// login's machine, account and command, stay with the owner.
+    #[tokio::test]
+    async fn the_daemons_own_words_reach_a_guest_with_no_machine_account_or_command() {
+        let down = Arc::new(Script {
+            threads: vec![place()],
+            recall_fails: true,
+            ..Script::default()
+        });
+        let (mut guest, watched) = watch_as_guest(down);
+        assert_eq!(
+            guest.next().await,
+            json!({"type": "error", "kind": "unreachable",
+                   "said": "the session cannot be reached now"})
+        );
+        over(watched).await;
+
+        let (mut guest, _watched) = watch_as_guest(Arc::new(Script::default()));
+        assert_eq!(
+            guest.next().await,
+            json!({"type": "error", "kind": "unknownThread", "said": "this session is gone"})
+        );
+
+        let script = Arc::new(Script {
+            threads: vec![place()],
+            account: Some("work".to_owned()),
+            ..Script::default()
+        });
+        let (mut owner, mut claude) = a_claude_turn_in(&script, None).await;
+        let (mut guest, _watched) = watch_as_guest(Arc::clone(&script));
+        through(&mut guest, "queue").await;
+        claude
+            .say(
+                json!({"type": "result", "subtype": "success", "is_error": true,
+                        "result": "Not logged in · Please run /login"}),
+            )
+            .await;
+        let theirs = owner.next().await;
+        assert!(theirs["payload"]["message"].is_string(), "{theirs}");
+        let end = guest.next().await;
+        assert_eq!(
+            (&end["threadId"], &end["type"], &end["payload"]),
+            (
+                &json!(THREAD),
+                &json!("turn.completed"),
+                &json!({"state": "failed"})
+            ),
+            "{end}"
+        );
+        assert_eq!(
+            owner.next().await["command"],
+            "run sudo -iu work claude and type /login"
+        );
+        assert_eq!(
+            guest.next().await,
+            json!({"type": "error", "kind": "unreachable",
+                   "said": "the agent is not logged in, and only the owner can log it in"})
+        );
+    }
+
+    /// Every failure a guest can get is its kind and a fixed text.
+    #[test]
+    fn a_failure_keeps_nothing_of_what_the_daemon_said_for_a_guest() {
+        for kind in [
+            Kind::UnknownThread,
+            Kind::Busy,
+            Kind::BadFrame,
+            Kind::Unreachable,
+            Kind::NotLoggedIn,
+            Kind::Checkpoint,
+            Kind::Diff,
+            Kind::StopTask,
+        ] {
+            let said = "ssh: connect to host cachyos-g14 port 22".to_owned();
+            let theirs = Failure {
+                kind,
+                ..not_logged_in(None, "cachyos-g14", Some("work".to_owned()), said)
+            };
+            let text = serde_json::to_string(&theirs).expect("it serialises");
+            let ours: Value = serde_json::from_str(&for_guest(text)).expect("JSON");
+            let fields = ours.as_object().expect("an object");
+            assert_eq!(
+                fields.keys().collect::<Vec<_>>(),
+                ["kind", "said", "type"],
+                "{ours}"
+            );
+            assert_ne!(ours["kind"], "notLoggedIn", "the page needs login fields");
+            for theirs in ["cachyos-g14", "work", "ssh", "sudo"] {
+                assert!(!ours.to_string().contains(theirs), "{theirs}: {ours}");
+            }
+        }
+        let odd = for_guest(r#"{"type":"error","kind":"new","said":"on cachyos-g14"}"#.to_owned());
+        assert!(
+            odd.contains("unreachable") && !odd.contains("cachyos-g14"),
+            "{odd}"
+        );
+
+        // What the agent wrote is the session, and it stays as it is.
+        let delta = r#"{"threadId":"a","type":"content.delta","payload":{"delta":"\"type\":\"turn.completed\" {\"type\":\"error\""}}"#;
+        assert_eq!(for_guest(delta.to_owned()), delta);
+    }
+
+    /// A guest's socket is not somebody attached, so the owner still gets
+    /// Y-451's notification for a request that only a guest sees.
+    #[tokio::test]
+    async fn a_request_only_a_guest_sees_still_notifies_the_owner() {
+        let (waits, mut heard) = mpsc::unbounded_channel();
+        let script = Arc::new(
+            Script {
+                threads: vec![place()],
+                registry: Registry::telling(waits),
+                ..Script::default()
+            }
+            .keeping(Journal {
+                run: "7".to_owned(),
+                input: prompted("fix it").into_bytes(),
+                out: lines(&[
+                    json!({"type": "system", "subtype": "init"}),
+                    a_command("r1"),
+                ]),
+                ..Journal::default()
+            }),
+        );
+        adopt_place(&script, "web", place())
+            .await
+            .expect("the keeper is read back");
+        let wait = Wait::new("web", THREAD, Phase::WaitingForApproval);
+        assert_eq!(heard.recv().await, Some(wait.clone()));
+        let mut claude = script.claude().await;
+
+        let (mut guest, watched) = watch_as_guest(Arc::clone(&script));
+        through(&mut guest, "queue").await;
+        claude.say(a_command("r2")).await;
+        assert_eq!(guest.next().await["payload"]["requestId"], "r2");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), heard.recv()).await,
+            Ok(Some(wait)),
+            "only a guest sees it"
+        );
+
+        let (mut owner, _served) = connect(Arc::clone(&script), Some(THREAD));
+        through(&mut owner, "queue").await;
+        claude.say(a_command("r3")).await;
+        while owner.next().await["payload"]["requestId"] != "r3" {}
+        assert!(heard.try_recv().is_err(), "the owner sees it");
+
+        guest.close();
+        over(watched).await;
+        assert!(lock(&script.registry.held).guests.is_empty(), "no seat");
+        claude.say(a_command("r4")).await;
+        while owner.next().await["payload"]["requestId"] != "r4" {}
+        assert!(heard.try_recv().is_err(), "the owner still sees it");
+    }
+
+    /// ADR-0048 decision 3: the lease's end closes the guest's socket, and
+    /// the turn runs on.
+    #[tokio::test]
+    async fn a_lease_that_ends_closes_the_guests_socket_and_the_turn_runs_on() {
+        let script = Arc::new(Script {
+            threads: vec![place()],
+            ..Script::default()
+        });
+        let (mut owner, mut claude) = a_claude_turn_in(&script, None).await;
+        let (end, lease) = oneshot::channel::<()>();
+        let (mut guest, watched) = watch_until(Arc::clone(&script), async {
+            let _ = lease.await;
+        });
+        through(&mut guest, "queue").await;
+        assert_eq!(lock(&script.registry.held).guests[&place().id], 1);
+
+        end.send(()).expect("the socket still watches");
+        over(watched).await;
+        assert!(lock(&script.registry.held).guests.is_empty(), "no seat");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "no interrupt"
+        );
+
+        claude.say(ended()).await;
+        assert_eq!(owner.next().await["payload"]["state"], "completed");
+        until_turn_over(&script).await;
     }
 }
