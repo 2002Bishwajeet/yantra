@@ -115,3 +115,8 @@ the friend's machine but the `claude mcp add` line.
 **Not decided here.** Messages in the encrypted archive (ADR-0032). Owner threads from other
 workspaces taking handoffs, which needs ADR-0037. Channels to wake the friend's TUI. A GitHub path for
 the friend.
+
+> **ADR-0039, decision 5, 2026-11-30 (Y-838):** a guest page now shows one live Chat thread, not
+> only a room, and the guest reaches it by a lease from a link
+> ([ADR-0048](0048-a-guest-joins-a-live-session-by-link.md)). Code handoff as git bundles and the
+> `gitleaks` gate stand.

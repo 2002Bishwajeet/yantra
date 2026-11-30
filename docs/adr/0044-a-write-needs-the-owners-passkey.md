@@ -322,3 +322,8 @@ Accessed 2026-11-09.
 > **The cost:** whoever reads that file on the laptop can read the dashboard from the owner's own
 > nodes for up to 30 days. That is the exfiltration decision 8 names, limited to reads from the
 > owner's own nodes. The daemon still holds no new secret value.
+
+> **ADR-0044, 2026-11-30 (Y-838):** a guest has no passkey. A guest lease sets its own cookie that
+> passes only the guest routes and dies with the lease
+> ([ADR-0048](0048-a-guest-joins-a-live-session-by-link.md) decision 5). Every owner route still
+> needs a passkey session.
