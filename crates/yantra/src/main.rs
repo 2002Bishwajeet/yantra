@@ -76,7 +76,8 @@ enum Command {
         /// ssh destination to run it on, as `~/.ssh/config` spells it
         #[arg(long)]
         machine: String,
-        /// Path to the repository **on that machine**, not on this one
+        /// Path to the repository **on that machine**, not on this one. That
+        /// machine completes a `~/…`
         #[arg(long)]
         repo: PathBuf,
         /// Command to run when the session opens, instead of an agent
@@ -92,7 +93,8 @@ enum Command {
         /// ssh destination to run it on, as `~/.ssh/config` spells it
         #[arg(long)]
         machine: Option<String>,
-        /// Path to the repository **on that machine**, not on this one
+        /// Path to the repository **on that machine**, not on this one. That
+        /// machine completes a `~/…`
         #[arg(long)]
         repo: Option<PathBuf>,
         /// Command to run when the session opens, instead of an agent
@@ -144,7 +146,7 @@ enum Command {
     Probe {
         /// Machine, as `~/.ssh/config` spells it
         machine: String,
-        /// Absolute path **on that machine**, not on this one
+        /// Path **on that machine**, not on this one: absolute, or `~/…`
         path: String,
     },
     /// Clone a repository onto a machine, inside a tmux session there
@@ -642,7 +644,7 @@ enum LsTarget {
     Dirs {
         /// Machine, as `~/.ssh/config` spells it
         machine: String,
-        /// Absolute path **on that machine**. Its `$HOME` if omitted
+        /// Path **on that machine**: absolute, or `~/…`. Its `$HOME` if omitted
         path: Option<String>,
         /// Make one directory of this name under the path first
         #[arg(long)]
@@ -679,7 +681,7 @@ async fn main() -> ExitCode {
             machine,
             repo,
             startup,
-        }) => new(&workspace, &machine, &repo, startup.as_deref()),
+        }) => new(&workspace, &machine, &repo, startup.as_deref()).await,
         Some(Command::Edit {
             workspace,
             machine,
@@ -689,7 +691,7 @@ async fn main() -> ExitCode {
         }) => {
             edit(
                 &workspace,
-                &workspace::Changes {
+                workspace::Changes {
                     machine,
                     repo,
                     startup: startup.map(Some).or(no_startup.then_some(None)),
@@ -1636,12 +1638,29 @@ async fn show_status(name: &str) -> ExitCode {
     }
 }
 
-/// Not `async`: writing one small file is the whole of it, and there is no
-/// machine to ask. `up` is what discovers whether `machine` and `repo` were
-/// right, on the far side and before a session exists (Y-081) — checking here
-/// would check this machine's filesystem for a path on another one.
-fn new(name: &str, machine: &str, repo: &Path, startup: Option<&str>) -> ExitCode {
-    match yantra_core::workspace::create(name, machine, repo, startup) {
+/// `status` and `logs` match a workspace's repo against the absolute path an
+/// agent reports, so the machine completes a `~/…` before it is written. Any
+/// other repo asks no machine.
+async fn repo_on(machine: &str, repo: &Path) -> Result<PathBuf, probe::Error> {
+    match repo.to_str() {
+        Some(text) => probe::expand(machine, text).await.map(PathBuf::from),
+        None => Ok(repo.to_owned()),
+    }
+}
+
+/// The machine is asked only for a `~/…` repo ([`repo_on`]). Any other repo is
+/// one small file, written with the fleet asleep: `up` is what discovers
+/// whether `machine` and `repo` were right, on the far side and before a
+/// session exists (Y-081).
+async fn new(name: &str, machine: &str, repo: &Path, startup: Option<&str>) -> ExitCode {
+    let repo = match repo_on(machine, repo).await {
+        Ok(repo) => repo,
+        Err(err) => {
+            report_error(&err);
+            return ExitCode::FAILURE;
+        }
+    };
+    match yantra_core::workspace::create(name, machine, &repo, startup) {
         Ok(workspace) => {
             println!("created {} on {}", workspace.name, workspace.machine);
             println!("  repo:   {}", workspace.repo.display());
@@ -1658,8 +1677,24 @@ fn new(name: &str, machine: &str, repo: &Path, startup: Option<&str>) -> ExitCod
     }
 }
 
-async fn edit(name: &str, changes: &workspace::Changes) -> ExitCode {
-    match yantra_core::edit::edit(name, changes).await {
+async fn edit(name: &str, mut changes: workspace::Changes) -> ExitCode {
+    // The machine the edit names is the one the repo will be on. A workspace
+    // that will not load has none, and `edit::edit` reports that file.
+    if let Some(repo) = &changes.repo
+        && let Some(machine) = changes
+            .machine
+            .clone()
+            .or_else(|| Some(workspace::load(name).ok()?.machine))
+    {
+        match repo_on(&machine, repo).await {
+            Ok(repo) => changes.repo = Some(repo),
+            Err(err) => {
+                report_error(&err);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match yantra_core::edit::edit(name, &changes).await {
         Ok(edited) => {
             let workspace = &edited.workspace;
             if edited.changed {
@@ -2263,8 +2298,9 @@ fn render_cloning(cloning: &clone::Cloning, plan: &clone::Plan) -> String {
     } else {
         "already cloning"
     };
+    // Quoted, or this shell completes the `~` with its own home (#930).
     format!(
-        "{verb} {} into {} on {}, in tmux session {}\n  watch it:  ssh -t {} tmux attach -t ={}\n  landed?    yantra probe {} {}\n",
+        "{verb} {} into {} on {}, in tmux session {}\n  watch it:  ssh -t {} tmux attach -t ={}\n  landed?    yantra probe {} '{}'\n",
         plan.url,
         plan.path,
         cloning.machine,
@@ -4224,6 +4260,40 @@ mod tests {
         assert!(Cli::try_parse_from(["yantra", "notify"]).is_err());
     }
 
+    /// Y-851: a `~/…` reaches the library as typed, because only the machine
+    /// knows its own home. `clone --into` has its own test below.
+    #[test]
+    fn a_path_under_home_is_left_for_the_machine_to_complete() {
+        let parsed = |args: &[&str]| Cli::try_parse_from(args).expect("parses").command;
+
+        assert!(matches!(
+            parsed(&["yantra", "probe", "mac", "~/src/r"]),
+            Some(Command::Probe { ref path, .. }) if path == "~/src/r"
+        ));
+        assert!(matches!(
+            parsed(&["yantra", "ls", "dirs", "mac", "~/src"]),
+            Some(Command::Ls {
+                target: LsTarget::Dirs { path: Some(ref path), .. }
+            }) if path == "~/src"
+        ));
+        assert!(matches!(
+            parsed(&["yantra", "new", "w", "--machine", "mac", "--repo", "~/src/r"]),
+            Some(Command::New { ref repo, .. }) if repo == Path::new("~/src/r")
+        ));
+        assert!(matches!(
+            parsed(&["yantra", "edit", "w", "--repo", "~/src/r"]),
+            Some(Command::Edit { repo: Some(ref repo), .. }) if repo == Path::new("~/src/r")
+        ));
+    }
+
+    /// The fleet may be asleep when a workspace is written: only a `~/…` repo
+    /// needs its machine, and this name resolves to none.
+    #[tokio::test]
+    async fn a_repo_that_is_not_under_home_asks_no_machine() {
+        let repo = repo_on("no-such-machine.invalid", Path::new("/srv/x")).await;
+        assert_eq!(repo.expect("unchanged"), Path::new("/srv/x"));
+    }
+
     /// Every field is optional on its own and at least one is mandatory
     /// together, because `yantra edit demo` asks for nothing and a verb that
     /// silently did nothing would read as one that worked.
@@ -5608,7 +5678,10 @@ mod tests {
         let started = render_cloning(&cloning(Opened::Created(session.clone())), &plan);
         assert!(started.starts_with("cloning https://github.com/o/r.git into ~/src/r on mac"));
         assert!(started.contains("tmux attach -t =clone-r"), "{started}");
-        assert!(started.contains("yantra probe mac ~/src/r"), "{started}");
+        assert!(
+            started.contains("yantra probe mac '~/src/r'\n"),
+            "{started}"
+        );
 
         let again = render_cloning(&cloning(Opened::Attached(session)), &plan);
         assert!(again.starts_with("already cloning"), "{again}");

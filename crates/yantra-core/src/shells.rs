@@ -375,7 +375,12 @@ async fn every_script() -> Vec<(String, String)> {
         logs::session_of(&r, "web"),
         logs::read(&r, REPO, None, 50, 0),
     );
-    drive!(r, "probe", probe::probe_on(&r, "m", "~/src/r"));
+    drive!(
+        r,
+        "probe",
+        probe::probe_on(&r, "m", "~/src/r"),
+        probe::expand_on(&r, "~/src/r"),
+    );
     drive!(
         r,
         "clone",

@@ -113,6 +113,11 @@ async fn a_clone_runs_in_its_session_lands_where_probe_looks_and_asks_twice_once
     assert!(found.exists, "{found:?}");
     assert_eq!(found.origin.as_deref(), Some(ORIGIN), "{found:?}");
 
+    // #930: the plan's own `~/` path, which is the one the verb's hint prints.
+    let hinted = probe::probe_on(&ssh, "fixture", &plan.path).await?;
+    assert!(hinted.exists, "{hinted:?}");
+    assert_eq!(hinted.origin.as_deref(), Some(ORIGIN), "{hinted:?}");
+
     // The session is still there to be watched after the clone has landed,
     // and a second ask attaches to it rather than cloning again.
     let again = clone::clone_on(&ssh, &tmux, Os::Other, "fixture", &plan).await?;

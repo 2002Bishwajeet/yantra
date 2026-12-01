@@ -20,6 +20,7 @@
 //! [D4]: ../../../docs/archive/design/04-workspace-creation.md
 //! [ADR-0019]: ../../../docs/adr/0019-a-probe-that-asks-a-machine-is-a-post.md
 
+use crate::clone::destination;
 use crate::ssh::{self, Exec, Ssh};
 use crate::tmux;
 
@@ -103,7 +104,8 @@ pub enum Error {
 }
 
 /// `path` of `None` is the machine's own `$HOME`, which is the only directory
-/// Yantra can name without asking. Nothing here composes a path.
+/// Yantra can name without asking. Nothing here composes a path: the machine
+/// completes a `~/…`, as it does for [`crate::clone`].
 pub async fn list(machine: &str, path: Option<&str>) -> Result<Listing, Error> {
     let ssh = Ssh::new(ssh::machine_at(machine).ok_or(Error::NoStateDir)?)?;
     list_on(&ssh, machine, path).await
@@ -152,7 +154,7 @@ fn valid_name(name: &str) -> bool {
 
 fn base(path: Option<&str>) -> String {
     match path {
-        Some(path) => tmux::sq(path),
+        Some(path) => destination(path),
         None => r#""$HOME""#.to_owned(),
     }
 }
@@ -482,6 +484,14 @@ mod tests {
     fn no_path_lists_the_machines_own_home() {
         assert!(command(None).contains("b=\"$HOME\""));
         assert!(make_command(None, "x").contains("b=\"$HOME\""));
+    }
+
+    /// #930: `ls dirs` and `--make` read a `~/…` as `clone --into` does.
+    #[test]
+    fn a_path_under_home_is_completed_by_the_machine() {
+        let base = "b=\"$HOME\"/'src'\n";
+        assert!(command(Some("~/src")).starts_with(base));
+        assert!(make_command(Some("~/src"), "x").starts_with(base));
     }
 
     /// One segment or nothing: a name that is a path would make a directory
