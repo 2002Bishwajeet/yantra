@@ -1154,9 +1154,9 @@ the wait and the wakes.
 
 ## The routes that hold a guest
 
-[`guest.rs`](src/guest.rs) (Y-841, Y-842,
-[ADR-0048](../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md) decisions 2 to 5) makes
-the guest link, keeps the lease and shows the guest one thread. [`yantra_multiplayer::lease`](../yantra-multiplayer/src/lease.rs)
+[`guest.rs`](src/guest.rs) (Y-841, Y-842, Y-843,
+[ADR-0048](../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md) decisions 2 to 6) makes
+the guest link, keeps the lease, shows the guest one thread and passes the controls. [`yantra_multiplayer::lease`](../yantra-multiplayer/src/lease.rs)
 decides every rule. This crate holds the store in `Fleet::guests`, asks who calls, and sets the
 cookie.
 
@@ -1166,10 +1166,16 @@ cookie.
   the thread store is **404**, and the route never asks ssh. An origin the daemon does not know yet
   is **503**. A home thread has no invite route.
 - **`GET /api/workspaces/{name}/threads/{thread}/guests` lists who holds a link or a visit** (Y-845),
-  behind `reading()`. The answer is **200** `[{id, opened, since, left}]`, the oldest first, with
-  both times in whole seconds. `opened` is `false` for a link that nobody opened. It reads memory
+  behind `reading()`. The answer is **200** `[{id, opened, label, driving, since, left}]`, the
+  oldest first, with both times in whole seconds. `opened` is `false` and `label` is `null` for a
+  link that nobody opened. `driving` marks the one visit that has the controls. It reads memory
   only, so a thread with no guest is `[]`, and so is a thread the store has not seen. It holds no
   code and no token.
+- **`PUT /api/workspaces/{name}/threads/{thread}/driver` passes the controls** (decision 6, Y-843),
+  behind `allowed()`. The body is `{"guest": "<lease id>"}`, or `{"guest": null}` to take them
+  back. The answer is **204**. An id that names no live visit to that thread is **404**, and the
+  driver stays. The owner drives until a pass. The controls return to the owner at the take back
+  and when the driver's lease ends, whatever ends it.
 - **`DELETE /api/guests/{id}` is *End***, behind `allowed()`. It ends the lease, or the link when
   nobody opened it, and answers **204**. An id that names neither is **404**.
 - **A `POST` opens a link, and a `GET` never does.** A chat app fetches a link's preview from the
@@ -1189,32 +1195,59 @@ cookie.
   owner handler asks `allowed()`. A new guest route goes under `/api/guest/` and calls it.
 - **`POST /api/guest/heartbeat` keeps the lease**, and answers **204**. A lease ends after 5 minutes
   with no heartbeat, at its cap, at *End*, or when the daemon restarts. Each is then a **403**.
-- **`GET /api/guest/visit` answers `{title}`**, the thread's title from the store or `null`, and
-  nothing else of the row. A store that cannot answer is `null`, because its error names a path.
+- **`GET /api/guest/visit` answers `{title, label}`**: the thread's title from the store or `null`,
+  the guest's own label, and nothing else of the row. A store that cannot answer is a `null`
+  title, because its error names a path.
 - **`GET /api/guest/chat?after=<cursor>` is the guest's socket** (decision 4, Y-842). The thread is
   the lease's, and no query names one. The gate checks the `Origin`, because it is an upgrade. The
   handler asks `admit` again and hands the socket to `chat::watch`. The socket asks `admit` every
   5 s and closes when the lease ended, so *End* closes it. The socket is not a heartbeat: the page
-  still sends the `POST`. A frame over 1 KiB closes the socket.
-- **A guest's socket only reads.** `chat::Watcher` passes a `ping` and drops every other frame and
-  every binary frame with no reply. It sends each `error` frame again as `{type, kind, said}` with
+  still sends the `POST`. A frame over 64 KiB closes the socket.
+- **A guest's socket sends a `comment` and a `turn`, and nothing else** (Y-843). `chat::Watcher`
+  passes those two and a `ping`. It drops `answer`, `cancel`, `revert`, `diff`, `stopTask`,
+  `stopAll` and every binary frame with no reply, so a guest answers no request. The handler gives
+  the socket the lease's token and the caller's identity as a `chat::Person`, and `chat.rs` asks
+  the lease store about each frame.
+- **A label comes from the lease, never from a frame.** A guest is `Guest 1` to `Guest 5`, the
+  lowest seat that was free at the open, and the owner is `Owner`. The store writes the label on a
+  comment, and `lease::said` writes it on a guest's turn. A real name can replace the seat with
+  no change on the wire.
+- **Only the driver's `turn` starts or queues.** The owner's `turn` gets `notDriver` while a guest
+  has the controls, and the owner keeps every other frame. A guest's `turn` gets `notDriver`
+  unless its lease has them. A driving guest's turn keeps only its `text`, at most 16 KiB, inside
+  `<guest label="Guest N">`, with every `<guest` and `</guest` in it escaped. It runs as
+  `supervised` whatever its frame says, with the thread's model, effort and context length, so the
+  owner answers each request on the owner's socket. A queue that holds a guest's text runs as
+  `supervised`, whoever sent its last turn. Y-844 adds Web Push and *Trust this guest*.
+- **A `comment` starts nothing.** A guest's takes its lease's label, and the owner's needs a live
+  lease on the thread. The store keeps the last 50 of a thread, in memory, until the thread's
+  last lease ends. An empty text, one over 16 KiB, or a thread with no guest is `badFrame`.
+- **Every socket of a thread with a live lease gets `driver` and `comment` frames**: on attach,
+  and when a comment, a pass, a take back or *End* bumps `Registry::reseat`. Each socket also
+  looks on its ping, because a lease that ends by silence or at its cap bumps nothing. A thread
+  with no lease gets neither frame. `Registry::seating` gives the registry the same store as
+  `Fleet::guests`, and no code holds the registry's lock and the store's lock together.
+- **The daemon's words reach a guest with a fixed text.** `chat::Watcher` sends each `error` frame again as `{type, kind, said}` with
   a fixed text for each kind, and `notLoggedIn` becomes `unreachable`. A failed turn also
   sends an `unreachable`, on a socket that stays open, so the page reads one as "cannot be reached"
   only when a close follows it. A `turn.completed` loses its `message`. So no ssh or git text, no
   machine, no account and no command reaches a guest. What the agent wrote passes unchanged. A new
   `Kind` does not compile until it has a guest text.
-- **The log names a lease id and a node.** It never names a code or a token. A cookie that another
-  node sends is a warning with both.
+- **The log names a lease id and a node.** It never names a code or a token, and never a comment's
+  or a turn's text (Q5). A cookie that another node sends is a warning with both.
 - **The invite and *End* have no CLI verb yet**, and
   [ADR-0012](../../docs/adr/0012-the-cli-and-the-daemon-are-two-callers-of-one-library.md) asks for
   one. This is an open gap and not a decision, as it is for a chat turn.
-- **The answers, the list and both bodies are in the contract.** `guest::answers()` gives
-  `contract.rs` the `{id, url}` and `{title}` answers, the list, and the `{hours}` and `{code}`
-  bodies. `web/src/api.ts` types them as `GuestInvited`, `GuestVisit`, `Guest[]`, `GuestInvite` and
-  `GuestJoin`. In `web/src/multiplayer/`, the owner's sheets read the invite, the list and *End*
+- **The answers, the list and the three bodies are in the contract.** `guest::answers()` gives
+  `contract.rs` the `{id, url}` and `{title, label}` answers, the list, and the `{hours}`, `{code}`
+  and `{guest}` bodies. `web/src/api.ts` types them as `GuestInvited`, `GuestVisit`, `Guest[]`,
+  `GuestInvite`, `GuestJoin` and `GuestDrive`. `chat::answers()` gives the `comment` and `driver`
+  frames and the `notDriver` failure, typed as `ChatComment`, `ChatDriver` and `ChatFailure`. In `web/src/multiplayer/`, the owner's sheets read the invite, the list and *End*
   (Y-845), and the guest page reads `GuestJoin` and `GuestVisit` (Y-842).
 - The tests are in `main.rs`, over the whole `app` and the real gate, with a paused clock. One
-  test upgrades the guest's socket on a real listener. The `Watcher`'s tests are in `chat.rs`.
+  test upgrades the guest's socket on a real listener. The `Watcher`'s tests are in `chat.rs`, and
+  so are the tests of the driver, the comments and a guest's turn, with two sockets on a fake
+  machine.
 
 ## The dashboard's types are checked against these routes, not trusted to match
 
@@ -1244,7 +1277,7 @@ types appended at the end of `api.ts` in one block.
 **`terminalSize` is the entry travelling the other way** — a shape the *browser* writes and the
 daemon reads (Y-129). `satisfies` checks the same thing about it, which is that the two sides spell
 one message identically; that the daemon then accepts it is `terminal.rs`'s own test. `guestInvite`
-and `guestJoin` travel the same way since Y-841.
+and `guestJoin` travel the same way since Y-841, and `guestDrive` since Y-843.
 
 ## TLS is not this crate's job, and the kernel proves the proxy
 

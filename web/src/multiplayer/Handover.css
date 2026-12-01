@@ -1,0 +1,43 @@
+/* The one tinted surface of the owner's dock while a guest has the controls. */
+.handover {
+  gap: 8px;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--m3-page-max-reading);
+  margin: 0 auto;
+  padding: 10px 12px 10px 16px;
+  border-radius: var(--md-sys-shape-corner-large-increased);
+  transition:
+    opacity var(--md-sys-motion-duration-default-effects) var(--md-sys-motion-spring-default-effects),
+    transform var(--md-sys-motion-duration-fast-spatial) var(--md-sys-motion-spring-fast-spatial);
+
+  @starting-style {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+.handover__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.handover__text {
+  display: flex;
+  flex: 1 1 200px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.handover__text p {
+  margin: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .handover {
+    transition: none;
+  }
+}

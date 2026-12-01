@@ -3,7 +3,7 @@ import { cleanup, waitFor } from '@testing-library/react'
 import * as contract from '@/contract.gen'
 import { answer, daemon } from '@/test/daemon'
 import { renderHookQueried } from '@/test/inQuery'
-import { GUESTS_POLL_MS, told, useEndGuest, useGuests, useInvite } from './hooks'
+import { GUESTS_POLL_MS, told, useDriver, useEndGuest, useGuests, useInvite } from './hooks'
 
 afterEach(() => {
   cleanup()
@@ -123,5 +123,36 @@ describe('useEndGuest', () => {
     await waitFor(() => expect(result.current.end.isSuccess).toBe(true))
     expect(result.current.end.error).toBeNull()
     expect(asked.mock.calls.filter(([, init]) => !init?.method)).toHaveLength(2)
+  })
+})
+
+describe('useDriver', () => {
+  const DRIVER = '/api/workspaces/site/threads/a1/driver'
+
+  it.each([
+    ['passes the controls to a visit', visit!.id],
+    ['takes them back', null],
+  ])('%s with a PUT, and reads the list again', async (_, guest) => {
+    const asked = vi.fn((_path: string, init?: RequestInit) => Promise.resolve(init?.method ? answer(204) : answer(200, [visit])))
+    vi.stubGlobal('fetch', asked)
+    const { result } = renderHookQueried(() => ({ list: useGuests('site', 'a1', false), drive: useDriver('site', 'a1') }))
+    await waitFor(() => expect(result.current.list.data).toHaveLength(1))
+    result.current.drive.mutate(guest)
+    await waitFor(() => expect(result.current.drive.isSuccess).toBe(true))
+    const [path, init] = asked.mock.calls[1]!
+    expect([path, init?.method, JSON.parse(String(init?.body))]).toEqual([DRIVER, 'PUT', { guest }])
+    await waitFor(() => expect(asked.mock.calls.filter(([, init]) => !init?.method)).toHaveLength(2))
+  })
+
+  it('keeps a 404 as an error, and still reads the list again', async () => {
+    const asked = vi.fn((_path: string, init?: RequestInit) =>
+      Promise.resolve(init?.method ? answer(404, 'no guest visit to this session has that id') : answer(200, [])),
+    )
+    vi.stubGlobal('fetch', asked)
+    const { result } = renderHookQueried(() => ({ list: useGuests('site', 'a1', false), drive: useDriver('site', 'a1') }))
+    await waitFor(() => expect(result.current.list.data).toEqual([]))
+    result.current.drive.mutate(visit!.id)
+    await waitFor(() => expect(result.current.drive.error?.kind).toBe('missing'))
+    await waitFor(() => expect(asked.mock.calls.filter(([, init]) => !init?.method)).toHaveLength(2))
   })
 })

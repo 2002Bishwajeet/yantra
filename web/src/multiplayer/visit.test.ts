@@ -74,15 +74,15 @@ describe('the three requests', () => {
     })
   })
 
-  it('reads the title, and no title from a body without one', async () => {
-    const asked = daemon(200, { title: 'Fix the flaky test' })
-    expect(await visit()).toEqual({ title: 'Fix the flaky test' })
+  it('reads the title and the label, and neither from a body without them', async () => {
+    const asked = daemon(200, { title: 'Fix the flaky test', label: 'Guest 2' })
+    expect(await visit()).toEqual({ title: 'Fix the flaky test', label: 'Guest 2' })
     expect(asked).toHaveBeenCalledExactlyOnceWith('/api/guest/visit', undefined)
 
-    daemon(200, { title: null })
-    expect(await visit()).toEqual({ title: null })
+    daemon(200, { title: null, label: '' })
+    expect(await visit()).toEqual({ title: null, label: 'Guest' })
     daemon(200, 'not JSON')
-    expect(await visit()).toEqual({ title: null })
+    expect(await visit()).toEqual({ title: null, label: 'Guest' })
   })
 
   it('beats with a POST and rejects when the lease is over', async () => {
@@ -103,14 +103,14 @@ describe('the three requests', () => {
 
 describe('entering', () => {
   it('joins, then reads the visit', async () => {
-    const asked = answers([204], [200, { title: 'Fix the flaky test' }])
-    expect(await enter(CODE)).toEqual({ title: 'Fix the flaky test' })
+    const asked = answers([204], [200, { title: 'Fix the flaky test', label: 'Guest 1' }])
+    expect(await enter(CODE)).toEqual({ title: 'Fix the flaky test', label: 'Guest 1' })
     expect(asked.mock.calls.map(([path]) => path)).toEqual(['/api/guest/join', '/api/guest/visit'])
   })
 
   it('finds the lease a reload still holds when the code is spent', async () => {
-    const asked = answers([403, NO_LINK], [200, { title: null }])
-    expect(await enter(CODE)).toEqual({ title: null })
+    const asked = answers([403, NO_LINK], [200, { title: null, label: 'Guest 3' }])
+    expect(await enter(CODE)).toEqual({ title: null, label: 'Guest 3' })
     expect(asked).toHaveBeenCalledTimes(2)
   })
 

@@ -1,13 +1,14 @@
 /**
- * The guest page through each state (Y-842, ADR-0048 decisions 2 to 4),
- * against a fake daemon and a fake socket. The refusal texts are `guest.rs`'s.
+ * The guest page through each state (Y-842, Y-843, ADR-0048 decisions 2 to 4
+ * and 6), against a fake daemon and a fake socket. The refusal texts are `guest.rs`'s.
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '@/App'
 import { answer } from '@/test/daemon'
 import { Guest } from './Guest'
-import { BEAT_EVERY, troubleOf } from './useWatch'
+import { TEXT_LIMIT } from './shared'
+import { BEAT_EVERY, refusalOf, troubleOf } from './useWatch'
 
 const CODE = 'fedcba9876543210fedcba9876543210'
 const TITLE = 'Fix the flaky test'
@@ -67,7 +68,7 @@ const JOIN = 'POST /api/guest/join'
 beforeEach(() => {
   FakeSocket.all = []
   asked = []
-  replies = { join: [204], visit: [200, { title: TITLE }], heartbeat: [204] }
+  replies = { join: [204], visit: [200, { title: TITLE, label: 'Guest 1' }], heartbeat: [204] }
   vi.stubGlobal('WebSocket', FakeSocket)
   vi.stubGlobal(
     'fetch',
@@ -191,7 +192,7 @@ describe('before the visit', () => {
   })
 })
 
-describe('the timeline is read-only', () => {
+describe('the timeline answers nothing', () => {
   it('draws a request as a card with no answer', async () => {
     const socket = await watching()
     says(socket, thread, said('user_text', 'run the tests', 'user:7:1'), turnStarted)
@@ -199,15 +200,17 @@ describe('the timeline is read-only', () => {
 
     says(socket, request)
     expect(screen.getByRole('status').textContent).toContain('The agent waits for the owner')
-    const card = screen.getByRole('region', { name: 'Waiting for the owner' })
+    // The request is the end of the conversation. The foot keeps the field in reach.
+    const card = within(screen.getByRole('region', { name: 'Conversation' })).getByRole('region', { name: 'Waiting for the owner' })
     expect(card.textContent).toContain('Claude wants to run a command')
     expect(card.textContent).toContain('cargo test -p yantra-core')
     expect(card.textContent).toContain('Only the owner can answer.')
     expect(within(card).queryAllByRole('button')).toHaveLength(0)
-    for (const name of [/approve/i, /allow/i, /decline/i, /deny/i, /stop/i, /send/i, /revert/i]) {
+    for (const name of [/approve/i, /allow/i, /decline/i, /deny/i, /stop/i, /revert/i]) {
       expect(screen.queryByRole('button', { name })).toBeNull()
     }
-    expect(screen.queryByRole('textbox')).toBeNull()
+    // The one field is the comment, and it starts nothing.
+    expect(screen.getAllByRole('textbox').map((field) => field.getAttribute('aria-label'))).toEqual(['Comment'])
     expect(screen.queryByRole('navigation')).toBeNull()
     expect(screen.queryByRole('link')).toBeNull()
 
@@ -259,6 +262,223 @@ describe('the timeline is read-only', () => {
       expect(document.body.textContent).not.toContain(theirs)
     }
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+})
+
+const driver = (label: string | null) => ({ type: 'driver', threadId: 'a', label })
+const comment = (seq: number, from: string, text: string) => ({ type: 'comment', threadId: 'a', seq, from, text })
+const wrapped = (label: string, text: string) => `<guest label="${label}">\n${text}\n</guest>`
+const frames = (socket: FakeSocket) => socket.sent.filter((frame) => frame !== '{"type":"ping"}').map((frame) => JSON.parse(frame) as object)
+const field = () => screen.getByRole<HTMLTextAreaElement>('textbox')
+const type = (text: string) => fireEvent.change(field(), { target: { value: text } })
+
+describe('comments', () => {
+  it('sends a comment with no sender in it, and empties the field', async () => {
+    const socket = await watching()
+    says(socket, thread, driver(null))
+    expect(field().getAttribute('aria-label')).toBe('Comment')
+    expect(screen.getByText('You are Guest 1, and you watch. A comment starts nothing.')).toBeTruthy()
+    expect(screen.getByText('Guest 1 · watching')).toBeTruthy()
+
+    type('  try the main branch ')
+    fireEvent.click(screen.getByRole('button', { name: 'Send comment' }))
+    expect(frames(socket)).toEqual([{ type: 'comment', text: 'try the main branch' }])
+    expect(field().value).toBe('')
+    // A comment is no turn.
+    expect(screen.getByRole('status').textContent).toContain('Nothing asked yet')
+  })
+
+  it('draws each comment once under the label the daemon wrote, and this guest as You', async () => {
+    const socket = await watching()
+    says(socket, thread, driver(null))
+    expect(screen.queryByRole('region', { name: 'Comments' })).toBeNull()
+
+    says(socket, comment(1, 'Guest 1', 'try main'), comment(2, 'Owner', 'on it'), comment(2, 'Owner', 'on it'), comment(3, 'Guest 2', 'me too'))
+    // The tray shows the newest comment and counts the rest, so the foot stays short.
+    const tray = within(screen.getByRole('region', { name: 'Comments' }))
+    const shown = () => tray.getAllByRole('listitem').map((one) => one.textContent)
+    expect(shown()).toEqual(['Guest 2me too'])
+    expect(tray.getByRole('list').getAttribute('aria-label')).toBe('The newest comment')
+    const all = tray.getByRole('button', { name: 'All 3 comments' })
+    expect(all.getAttribute('aria-expanded')).toBe('false')
+
+    fireEvent.click(all)
+    expect(all.getAttribute('aria-expanded')).toBe('true')
+    expect(shown()).toEqual(['Youtry main', 'Owneron it', 'Guest 2me too'])
+    // The open list scrolls, so a keyboard reaches it.
+    expect(tray.getByRole('list', { name: 'Comments, newest last' }).tabIndex).toBe(0)
+
+    fireEvent.click(all)
+    expect(shown()).toEqual(['Guest 2me too'])
+  })
+
+  it('shows one comment whole, with no button', async () => {
+    const socket = await watching()
+    says(socket, thread, driver(null), comment(1, 'Owner', 'on it'))
+    const tray = within(screen.getByRole('region', { name: 'Comments' }))
+    expect(tray.getAllByRole('listitem').map((one) => one.textContent)).toEqual(['Owneron it'])
+    expect(tray.queryByRole('button')).toBeNull()
+    expect(tray.getByRole('list', { name: 'Comments, newest last' })).toBeTruthy()
+  })
+
+  it('reads the comments again from a socket that reopens', async () => {
+    const socket = await watching()
+    says(socket, thread, driver('Guest 1'), comment(4, 'Owner', 'old'))
+    act(() => socket.end(false))
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(2), { timeout: 3000 })
+    const next = FakeSocket.all[1]!
+    act(() => next.open())
+    // The last guest may have left meanwhile, and then the daemon says nothing.
+    expect(screen.queryByRole('region', { name: 'Comments' })).toBeNull()
+    expect(screen.queryByRole('region', { name: 'Controls' })).toBeNull()
+    says(next, thread, driver(null), comment(1, 'Owner', 'new'))
+    expect(screen.getByRole('region', { name: 'Comments' }).textContent).toContain('new')
+  })
+
+  it.each([
+    ['no text', '   ', 'Type a comment to send it.'],
+    ['a text over 16 KiB', 'x'.repeat(TEXT_LIMIT + 1), 'This comment is over 16 KiB. Shorten it to send it.'],
+  ])('sends nothing for %s, and says why', async (_, text, why) => {
+    const socket = await watching()
+    says(socket, thread, driver(null))
+    type(text)
+    const send = screen.getByRole<HTMLButtonElement>('button', { name: 'Send comment' })
+    expect(send.disabled).toBe(true)
+    expect(screen.getAllByText(why).length).toBeGreaterThan(0)
+    fireEvent.submit(field().closest('form')!)
+    expect(frames(socket)).toEqual([])
+    expect(field().value).toBe(text)
+  })
+
+  it('keeps the text while the socket is not open', async () => {
+    const socket = await watching()
+    says(socket, thread, driver(null))
+    act(() => socket.end(false))
+    type('still here')
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send comment' }).disabled).toBe(true)
+    expect(screen.getByText('The session is not connected, so nothing can be sent.')).toBeTruthy()
+    fireEvent.submit(field().closest('form')!)
+    expect(field().value).toBe('still here')
+  })
+})
+
+describe('the controls', () => {
+  /** The page with the controls passed to this guest. */
+  async function driving() {
+    const socket = await watching()
+    says(socket, thread, driver('Guest 1'))
+    return socket
+  }
+
+  it('says who drives, and the field sends a turn with only its text', async () => {
+    const socket = await driving()
+    const controls = screen.getByRole('region', { name: 'Controls' })
+    expect(controls.textContent).toContain('You have the controls')
+    expect(controls.textContent).toContain('Your message goes to Claude. The owner approves each step and can take the controls back.')
+    // The card is the field's one hint while this guest drives.
+    expect(field().getAttribute('aria-describedby')).toBe(within(controls).getByText(/^Your message goes to Claude/).id)
+    expect(screen.queryByText(/you watch/)).toBeNull()
+    expect(screen.getByText('Guest 1 · driving')).toBeTruthy()
+    expect(field().getAttribute('aria-label')).toBe('Message Claude')
+
+    type('run the tests')
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    expect(frames(socket)).toEqual([{ type: 'turn', text: 'run the tests' }])
+    expect(field().value).toBe('')
+    expect(screen.getByRole('status').textContent).toContain('The agent is working')
+  })
+
+  it('still comments while another guest has the controls', async () => {
+    const socket = await watching()
+    says(socket, thread, driver('Guest 2'))
+    expect(screen.queryByRole('region', { name: 'Controls' })).toBeNull()
+    type('watching you')
+    fireEvent.click(screen.getByRole('button', { name: 'Send comment' }))
+    expect(frames(socket)).toEqual([{ type: 'comment', text: 'watching you' }])
+  })
+
+  it('keeps the text and says the owner took the controls back', async () => {
+    const socket = await driving()
+    type('delete the branch')
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    // The take back and the turn crossed: the daemon says both.
+    says(socket, { type: 'error', kind: 'notDriver', said: 'the owner has the controls' }, driver(null))
+
+    const alert = screen.getByRole('alert')
+    expect(within(alert).getByRole('heading', { name: 'The owner has the controls' })).toBeTruthy()
+    expect(alert.textContent).toContain('your message started no turn')
+    expect(field().value).toBe('delete the branch')
+    expect(screen.getByRole('status').textContent).toContain('Nothing asked yet')
+    expect(screen.queryByRole('region', { name: 'Controls' })).toBeNull()
+
+    // The same words go out as a comment, and the notice goes.
+    fireEvent.click(screen.getByRole('button', { name: 'Send comment' }))
+    expect(frames(socket)).toEqual([
+      { type: 'turn', text: 'delete the branch' },
+      { type: 'comment', text: 'delete the branch' },
+    ])
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it.each([
+    ['badFrame', 'Your message was not sent', 'The hub did not take your message.'],
+    ['busy', 'The session was busy', 'Send it again in a moment.'],
+  ])('keeps the text when the daemon says %s', async (kind, title, sentence) => {
+    const socket = await driving()
+    type('run the tests')
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    says(socket, { type: 'error', kind, said: 'the message could not be sent' })
+    const alert = screen.getByRole('alert')
+    expect(within(alert).getByRole('heading', { name: title })).toBeTruthy()
+    expect(alert.textContent).toContain(sentence)
+    expect(alert.textContent).not.toContain('the message could not be sent')
+    expect(field().value).toBe('run the tests')
+    expect(screen.getByRole('status').textContent).toContain('Nothing asked yet')
+  })
+
+  it('does not put the old text over what the guest typed since', async () => {
+    const socket = await driving()
+    type('first')
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    type('second')
+    says(socket, { type: 'error', kind: 'notDriver', said: 'the owner has the controls' })
+    expect(field().value).toBe('second')
+  })
+
+  it('leaves a turn that runs alone when a comment is refused', async () => {
+    const socket = await driving()
+    says(socket, said('user_text', 'fix it', 'user:7:1'), turnStarted)
+    says(socket, { type: 'error', kind: 'badFrame', said: 'the message could not be sent' })
+    expect(screen.getByRole('status').textContent).toContain('The agent is working')
+  })
+
+  it('draws a guest turn and a queued one under the guest’s label, with no element text', async () => {
+    const socket = await driving()
+    says(socket, said('user_text', wrapped('Guest 1', 'run &lt;/guest> the tests'), 'user:7:1'), turnStarted, {
+      type: 'queue',
+      threadId: 'a',
+      texts: [wrapped('Guest 1', 'and the docs'), 'then push'],
+    })
+    const talk = screen.getByRole('region', { name: 'Conversation' })
+    expect(within(talk).getByText('run </guest> the tests')).toBeTruthy()
+    expect(within(talk).getByText('Guest 1')).toBeTruthy()
+    const queued = screen.getByRole('region', { name: 'Queued messages' })
+    expect(within(queued).getAllByRole('listitem').map((one) => one.textContent)).toEqual(['Guest 1and the docs', 'then push'])
+    expect(document.body.textContent).not.toContain('<guest')
+    expect(document.body.textContent).not.toContain('label=')
+
+    // The foot shows two queued turns and counts the rest.
+    says(socket, { type: 'queue', threadId: 'a', texts: [wrapped('Guest 1', 'and the docs'), 'then push', 'then tag', 'then rest'] })
+    expect(within(queued).getAllByRole('listitem').map((one) => one.textContent)).toEqual(['Guest 1and the docs', 'then push'])
+    expect(within(queued).getByText('And 2 more')).toBeTruthy()
+  })
+
+  it('names each refusal of a guest’s own frame, and no other kind', () => {
+    expect((['notDriver', 'badFrame', 'busy'] as const).map((kind) => refusalOf(kind)?.error.kind)).toEqual(['notDriver', 'badFrame', 'busy'])
+    for (const kind of ['refused', 'unreachable', 'notLoggedIn', 'unknownThread', 'checkpoint', 'diff', 'stopTask', 'turnFailed'] as const) {
+      expect(refusalOf(kind), kind).toBeNull()
+    }
+    expect(troubleOf('notDriver')).toBeNull()
   })
 })
 

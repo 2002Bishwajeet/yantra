@@ -782,6 +782,8 @@ export type {
   ChangedFile,
   ChatAttached,
   ChatBranchDiff,
+  ChatComment,
+  ChatDriver,
   ChatFailure,
   ChatFrame,
   ChatNotAttached,
@@ -887,13 +889,27 @@ export type GuestInvited = { id: string; url: string }
 /** One entry of `GET /api/workspaces/{name}/threads/{thread}/guests`: a visit,
  *  or a link that nobody has opened. `since` and `left` are whole seconds: since
  *  the join or since the link was made, and until the cap or until the link no
- *  longer opens. A guest has no name until Y-843. */
-export type Guest = { id: string; opened: boolean; since: number; left: number }
+ *  longer opens. `label` is the visit's name, and `null` for a link. `driving`
+ *  marks the one visit that has the controls (decision 6). */
+export type Guest = {
+  id: string
+  opened: boolean
+  label: string | null
+  driving: boolean
+  since: number
+  left: number
+}
+
+/** The body of `PUT /api/workspaces/{name}/threads/{thread}/driver`: the visit
+ *  that gets the controls, or `null` to take them back. The answer is a 204,
+ *  and a 404 when the id names no live visit to that thread. */
+export type GuestDrive = { guest: string | null }
 
 /** The body of `POST /api/guest/join`: the code from `/join/<code>`. The
  *  answer is a 204 with the guest cookie. A `GET` never opens a link. */
 export type GuestJoin = { code: string }
 
 /** `GET /api/guest/visit` (decision 4): all a guest reads of the thread
- *  besides its timeline. No title is a thread that has none yet. */
-export type GuestVisit = { title: string | null }
+ *  besides its timeline. No title is a thread that has none yet. `label` is
+ *  the name this guest's comments and turns carry. */
+export type GuestVisit = { title: string | null; label: string }

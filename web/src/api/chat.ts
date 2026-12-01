@@ -2,6 +2,8 @@ import {
   HARNESSES,
   type ChatAttached,
   type ChatBranchDiff,
+  type ChatComment,
+  type ChatDriver,
   type ClaudeModel,
   type ContextLength,
   type ChatQueue,
@@ -37,6 +39,8 @@ export type ChatErrorKind =
   | 'diff'
   // The agent could not stop a background task, or it no longer runs (ADR-0041).
   | 'stopTask'
+  // Somebody else has the controls, so the turn was not taken (ADR-0048 decision 6).
+  | 'notDriver'
   // The agent's turn ended failed: ssh refused, the harness not found.
   | 'turnFailed'
 
@@ -50,6 +54,7 @@ const sentences: Record<ChatErrorKind, string> = {
   checkpoint: "git on the workspace's machine could not keep or restore this chat's files.",
   diff: "git on the workspace's machine could not diff this chat's branch.",
   stopTask: 'The agent could not stop that background task. It may have ended already.',
+  notDriver: 'A guest has the controls, so the message was not sent. Take the controls back to send it.',
   turnFailed: 'The agent could not finish the turn.',
 }
 
@@ -188,6 +193,8 @@ export type ChatSocket = {
   revert: (turn: number) => boolean
   /** Asks for the thread's whole-branch diff, which `onBranchDiff` receives. */
   diff: () => boolean
+  /** Sends a comment to everybody on the thread. It starts no turn. */
+  comment: (text: string) => boolean
   /** Sends an image and resolves to its path on the machine, or rejects with
    *  an `AttachError`. The daemon replies to images in the order they went. */
   attach: (file: Blob) => Promise<string>
@@ -204,6 +211,7 @@ const KINDS: ReadonlySet<string> = new Set([
   'checkpoint',
   'diff',
   'stopTask',
+  'notDriver',
 ])
 const NAMES: ReadonlySet<string> = new Set(HARNESSES)
 
@@ -259,6 +267,25 @@ function queueOf(said: object): ChatQueue | null {
     : null
 }
 
+function commentOf(said: object): ChatComment | null {
+  const c = said as Partial<Record<keyof ChatComment, unknown>>
+  return typeof c.threadId === 'string' &&
+    typeof c.seq === 'number' &&
+    Number.isInteger(c.seq) &&
+    typeof c.from === 'string' &&
+    c.from !== '' &&
+    typeof c.text === 'string'
+    ? (said as ChatComment)
+    : null
+}
+
+function driverOf(said: object): ChatDriver | null {
+  const d = said as Partial<Record<keyof ChatDriver, unknown>>
+  return typeof d.threadId === 'string' && (d.label === null || (typeof d.label === 'string' && d.label !== ''))
+    ? (said as ChatDriver)
+    : null
+}
+
 /** A daemon frame, or `null` for one this dashboard cannot read. */
 export function frameOf(
   text: string,
@@ -269,6 +296,8 @@ export function frameOf(
   | ChatNotAttached
   | ChatBranchDiff
   | ChatQueue
+  | ChatComment
+  | ChatDriver
   | ChatPong
   | null {
   let said: unknown
@@ -290,6 +319,8 @@ export function frameOf(
   }
   if (said.type === 'branchDiff') return branchDiffOf(said)
   if (said.type === 'queue') return queueOf(said)
+  if (said.type === 'comment') return commentOf(said)
+  if (said.type === 'driver') return driverOf(said)
   if (said.type === 'error') {
     const failure = said as Partial<ChatFailure> & Partial<Record<keyof Login, unknown>>
     if (typeof failure.kind !== 'string' || !KINDS.has(failure.kind) || typeof failure.said !== 'string') return null
@@ -319,6 +350,8 @@ export function openChat(
     onRestart,
     onBranchDiff,
     onQueue,
+    onComment,
+    onDriver,
     pauses = PAUSES,
   }: {
     onEvent: (event: ThreadEvent) => void
@@ -326,6 +359,10 @@ export function openChat(
     onBranchDiff?: (diff: ChatBranchDiff) => void
     /** The turns waiting for the running one, which is no event of the timeline either. */
     onQueue?: (queue: ChatQueue) => void
+    /** A comment on a thread that has a guest. An attach sends the kept ones again. */
+    onComment?: (comment: ChatComment) => void
+    /** Who has the controls of a thread that has a guest. */
+    onDriver?: (driver: ChatDriver) => void
     onError: (error: ChatError) => void
     onOpen?: () => void
     /** The socket dropped and a reopen is waiting. */
@@ -503,6 +540,14 @@ export function openChat(
         onQueue?.(frame)
         return
       }
+      if (frame.type === 'comment') {
+        onComment?.(frame)
+        return
+      }
+      if (frame.type === 'driver') {
+        onDriver?.(frame)
+        return
+      }
       if (frame.type === 'error') {
         said = frame.kind === 'unknownThread' || frame.kind === 'notLoggedIn'
         // The `thread.started` before it refilled the budget, which this takes back.
@@ -574,6 +619,7 @@ export function openChat(
     stopAll: () => send({ type: 'stopAll' }),
     revert: (turn) => send({ type: 'revert', turn }),
     diff: () => send({ type: 'diff' }),
+    comment: (text) => send({ type: 'comment', text }),
     attach: (file) => {
       if (file.size > IMAGE_LIMIT) return Promise.reject(new AttachError('tooLarge'))
       if (!IMAGE_TYPES.includes(file.type)) return Promise.reject(new AttachError('notAnImage'))

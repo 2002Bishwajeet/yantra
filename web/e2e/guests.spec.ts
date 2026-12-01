@@ -105,8 +105,11 @@ test.describe('guests', () => {
     await expect(rows).toHaveCount(3)
     await expect(rows.nth(0)).toContainText('You')
     await expect(rows.nth(0)).toContainText('Driving')
+    await expect(rows.nth(1)).toContainText('Guest 1')
     await expect(rows.nth(1)).toContainText('Watching')
     await expect(rows.nth(1)).toContainText('Joined 12m ago · ends in 3h 48m')
+    await expect(rows.nth(1).getByRole('button', { name: 'Pass the controls to Guest 1' })).toBeVisible()
+    await expect(rows.nth(2).getByRole('button', { name: /controls/ })).toHaveCount(0)
     await expect(rows.nth(2)).toContainText('Not opened')
     await expect(rows.nth(2)).toContainText('Opens for 29m more')
     await expect(panel).not.toContainText(/[0-9a-f]{32}/)
@@ -120,6 +123,63 @@ test.describe('guests', () => {
     await panel.getByRole('button', { name: 'Done' }).click()
     await expect(panel).toBeHidden()
     await expect(header(page)).toHaveAccessibleName(/^Guests\s*1 link not opened$/)
+  })
+
+  test('the owner passes the controls, comments, and takes the controls back', async ({ page, size }) => {
+    const field = page.getByRole('combobox', { name: /^Message Claude/ })
+    await expect(field).toBeVisible()
+    const panel = await openPanel(page)
+    const rows = panel.getByRole('list', { name: 'On this thread' }).getByRole('listitem')
+    await panel.getByRole('button', { name: 'Pass the controls to Guest 1' }).click()
+    await expect(rows.nth(0)).toContainText('Watching')
+    await expect(rows.nth(1)).toContainText('Driving')
+    await expect(rows.nth(1).getByRole('button', { name: 'Take the controls back from Guest 1' })).toBeVisible()
+    await expect(panel.getByText(/^Guest 1 has the controls/)).toBeVisible()
+    await axe(page)
+    // Take back and End for the visit, End for the link, Invite a guest and Done.
+    await everyTargetIs48(panel, 5)
+    await panel.getByRole('button', { name: 'Done' }).click()
+    await expect(panel).toBeHidden()
+
+    // The chat says who has the controls, and its field sends a comment.
+    const controls = page.getByRole('region', { name: 'Controls' })
+    await expect(controls).toContainText('Guest 1 has the controls')
+    const comment = page.getByRole('combobox', { name: 'Comment to Guest 1' })
+    await comment.fill('Slow down')
+    await page.getByRole('button', { name: 'Send comment' }).click()
+    const tray = page.getByRole('region', { name: 'Comments' }).getByRole('listitem')
+    await expect(tray).toHaveText(['YouSlow down'])
+    expect((await page.request.post('/api/fixture/guest-comment', { data: { text: 'Try the main branch' } })).status()).toBe(204)
+    // The tray shows the newest comment, and All opens the rest.
+    await expect(tray).toHaveText(['Guest 1Try the main branch'])
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0)
+    await axe(page)
+    await screenshot(page, 'guest-handover', 'guests', size)
+    await page.getByRole('button', { name: 'All 2 comments' }).click()
+    await expect(tray).toHaveText(['YouSlow down', 'Guest 1Try the main branch'])
+    await axe(page)
+
+    const back = controls.getByRole('button', { name: 'Take back' })
+    expect((await back.boundingBox())!.height).toBeGreaterThanOrEqual(40)
+    await back.click()
+    await expect(controls).toHaveCount(0)
+    await expect(field).toBeVisible()
+    // The comments stay for the owner to read.
+    await expect(tray).toHaveCount(2)
+    await header(page).click()
+    await expect(page.getByRole('dialog', { name: 'Guests' }).getByRole('button', { name: 'Pass the controls to Guest 1' })).toBeVisible()
+  })
+
+  test('ending the visit of the guest who drives gives the controls back', async ({ page }) => {
+    const panel = await openPanel(page)
+    await panel.getByRole('button', { name: 'Pass the controls to Guest 1' }).click()
+    await expect(panel.getByRole('button', { name: 'Take the controls back from Guest 1' })).toBeVisible()
+    await panel.getByRole('button', { name: /^End the visit/ }).click()
+    const rows = panel.getByRole('list', { name: 'On this thread' }).getByRole('listitem')
+    await expect(rows).toHaveCount(2)
+    await expect(rows.nth(0)).toContainText('Driving')
+    await panel.getByRole('button', { name: 'Done' }).click()
+    await expect(page.getByRole('region', { name: 'Controls' })).toHaveCount(0)
   })
 
   test('ending the last link takes the button from the header', async ({ page }) => {
@@ -166,8 +226,8 @@ test.describe('guests', () => {
     await expect(sheet).toBeHidden()
 
     const panel = await openPanel(page)
-    // End for the visit and for each of the two links, Invite a guest and Done.
-    await everyTargetIs48(panel, 5)
+    // Pass the controls and End for the visit, End for each of the two links, Invite a guest and Done.
+    await everyTargetIs48(panel, 6)
   })
 })
 

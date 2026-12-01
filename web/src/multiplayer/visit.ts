@@ -73,7 +73,11 @@ export async function visit(): Promise<GuestVisit> {
   const response = await ask('/api/guest/visit')
   // A 200 is a live lease, whatever the body holds.
   const body = (await response.json().catch(() => null)) as Partial<GuestVisit> | null
-  return { title: typeof body?.title === 'string' ? body.title : null }
+  return {
+    title: typeof body?.title === 'string' ? body.title : null,
+    // An older daemon names no guest, and one word still labels the page.
+    label: typeof body?.label === 'string' && body.label !== '' ? body.label : 'Guest',
+  }
 }
 
 /** Says the page is still here. The lease ends after 5 minutes without one. */

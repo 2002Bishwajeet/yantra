@@ -17,8 +17,9 @@ export type PrimaryActionProps = {
   /** A request is in flight, and the button shows a spinner. */
   pending?: boolean
   /** A turn is running: the button is a Stop. With `queues`, a message ready to send gets a
-   *  Queue beside it, and the daemon sends it when the turn ends (Y-561). */
-  running?: { agent: string; stopping: boolean; onStop: () => void; reason: string; queues?: boolean } | null
+   *  Queue beside it, and the daemon sends it when the turn ends (Y-561). `queues` as a word
+   *  names that button when it does something else, as a comment does. */
+  running?: { agent: string; stopping: boolean; onStop: () => void; reason: string; queues?: boolean | string } | null
 }
 
 function Spinner() {
@@ -58,7 +59,7 @@ export function PrimaryAction(props: PrimaryActionProps) {
         {running.queues && reason === null ? (
           <button
             aria-busy={pending || undefined}
-            aria-label="Queue"
+            aria-label={typeof running.queues === 'string' ? running.queues : 'Queue'}
             className="composer-action"
             data-kind="queue"
             type="submit"

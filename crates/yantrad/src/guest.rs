@@ -4,15 +4,21 @@
 //! the store, asks who calls, and sets the cookie.
 //!
 //! **A guest reads one thread** (decision 4, Y-842): `GET /api/guest/visit`
-//! answers its title, and `GET /api/guest/chat` is [`crate::chat::watch`] on
-//! it. The thread is the lease's, and no request names one.
+//! answers its title and the guest's label, and `GET /api/guest/chat` is
+//! [`crate::chat::watch`] on it. The thread is the lease's, and no request
+//! names one.
+//!
+//! **The owner passes the controls** (decision 6, Y-843): `PUT
+//! /api/workspaces/{name}/threads/{thread}/driver` names a visit, or `null`
+//! to take them back. The guest's socket then sends a `turn`, and any guest's
+//! socket sends a `comment`. [`crate::chat`] asks the store about each one.
 //!
 //! **A `POST` opens a link, never a `GET`.** A chat app fetches a link's
 //! preview from the sender's phone, which is the owner's node. A `GET` that
 //! opened would bind the lease to the owner and spend the code.
 //!
 //! **In memory only**, so a restart ends every lease. The log names a lease
-//! id and a node, and never a code or a token.
+//! id and a node, and never a code, a token, or a comment's or a turn's text.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,7 +27,7 @@ use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use yantra_core::inventory::Inventory;
 use yantra_multiplayer::lease::{self, Cap, Identity, Lease};
@@ -67,6 +73,10 @@ where
             "/workspaces/{name}/threads/{thread}/guests",
             get(guests::<I>),
         )
+        .route(
+            "/workspaces/{name}/threads/{thread}/driver",
+            put(drive::<I>),
+        )
         .route("/guests/{id}", delete(end::<I>))
         .route("/guest/join", post(join::<I>))
         .route("/guest/heartbeat", post(heartbeat::<I>))
@@ -83,12 +93,12 @@ fn refused(status: StatusCode, said: impl Into<String>) -> Refused {
     }
 }
 
-fn lock(leases: &Leases) -> MutexGuard<'_, lease::Leases> {
+pub(crate) fn lock(leases: &Leases) -> MutexGuard<'_, lease::Leases> {
     leases.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Tokio's clock, so a test with a paused clock moves it.
-fn now() -> Instant {
+pub(crate) fn now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
@@ -231,6 +241,9 @@ async fn invite<I: Inventory + Clone + Send + Sync + 'static>(
 struct Guest {
     id: String,
     opened: bool,
+    /// `null` for a link nobody opened.
+    label: Option<String>,
+    driving: bool,
     since: u64,
     left: u64,
 }
@@ -240,6 +253,8 @@ impl From<lease::Guest> for Guest {
         Self {
             id: guest.id,
             opened: guest.opened,
+            label: guest.label,
+            driving: guest.driving,
             since: guest.since.as_secs(),
             left: guest.left.as_secs(),
         }
@@ -274,7 +289,50 @@ async fn end<I: Inventory + Clone + Send + Sync + 'static>(
             "no guest link or visit has that id",
         ));
     }
+    state.fleet.chats.reseat();
     tracing::info!("guest lease {id}: ended by {}", caller.node);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+struct Drive {
+    /// The visit that gets the controls. `null` gives them back to the owner.
+    guest: Option<String>,
+}
+
+/// *Pass the controls* and *Take back* (decision 6). Only a live visit to
+/// this thread gets them, so a link nobody opened is **404**.
+async fn drive<I: Inventory + Clone + Send + Sync + 'static>(
+    State(state): State<Door<I>>,
+    ConnectInfo(from): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path((workspace, thread)): Path<(String, String)>,
+    Json(asked): Json<Drive>,
+) -> Result<StatusCode, Refused> {
+    let caller = allowed(&state.authoriser, &from, &headers).await?;
+    let thread = Thread { workspace, thread };
+    match &asked.guest {
+        Some(id) => {
+            if !lock(&state.fleet.guests).pass(&thread, id, now()) {
+                return Err(refused(
+                    StatusCode::NOT_FOUND,
+                    "no guest visit to this session has that id",
+                ));
+            }
+            tracing::info!("guest lease {id}: given the controls by {}", caller.node);
+        }
+        None => {
+            lock(&state.fleet.guests).take(&thread);
+            tracing::info!(
+                "chat {}: {} took the controls of thread {} back",
+                thread.workspace,
+                caller.node,
+                thread.thread
+            );
+        }
+    }
+    state.fleet.chats.reseat();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -329,10 +387,12 @@ async fn heartbeat<I: Inventory + Clone + Send + Sync + 'static>(
 #[derive(serde::Serialize)]
 struct Visit {
     title: Option<String>,
+    /// The name this guest's comments and turns carry.
+    label: String,
 }
 
-/// What the guest's page says it shows: the thread's title, and nothing else
-/// of its row. A store that cannot answer is no title, so its error, which
+/// What the guest's page says it shows: the thread's title and the guest's
+/// own label, and nothing else of the thread's row. A store that cannot answer is no title, so its error, which
 /// names a path, never reaches a guest.
 async fn visit<I: Inventory + Clone + Send + Sync + 'static>(
     State(state): State<Door<I>>,
@@ -350,6 +410,7 @@ async fn visit<I: Inventory + Clone + Send + Sync + 'static>(
     };
     Ok(Json(Visit {
         title: row.and_then(|row| row.title),
+        label: lease.label(),
     }))
 }
 
@@ -367,12 +428,22 @@ async fn chat<I: Inventory + Clone + Send + Sync + 'static>(
         .admit(token, &guest, now())
         .map_err(|error| no_lease(&error, &guest))?;
     tracing::info!("guest lease {}: node {} watches", lease.id, guest.node);
-    let ended = lease_ended(Arc::clone(&state.fleet.guests), token.to_owned(), guest);
+    let ended = lease_ended(
+        Arc::clone(&state.fleet.guests),
+        token.to_owned(),
+        guest.clone(),
+    );
     let registry = state.fleet.chats.clone();
+    let person = crate::chat::Person::Guest {
+        id: lease.id,
+        token: token.to_owned(),
+        identity: guest,
+    };
     Ok(crate::chat::watch(
         upgrade,
         registry,
         lease.thread,
+        person,
         &uri,
         ended,
     ))
@@ -386,7 +457,7 @@ pub(crate) async fn lease_ended(leases: Leases, token: String, guest: Identity) 
     }
 }
 
-/// The invite's and the visit's answers, the list and the two bodies the
+/// The invite's and the visit's answers, the list and the three bodies the
 /// browser writes, for the check in [`crate::contract`].
 #[cfg(test)]
 pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> {
@@ -412,12 +483,16 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                 Guest {
                     id: "0123456789abcdef0123456789abcdef".to_owned(),
                     opened: true,
+                    label: Some("Guest 1".to_owned()),
+                    driving: false,
                     since: 720,
                     left: 13_680,
                 },
                 Guest {
                     id: "89abcdef0123456789abcdef01234567".to_owned(),
                     opened: false,
+                    label: None,
+                    driving: false,
                     since: 60,
                     left: 1740,
                 },
@@ -435,7 +510,18 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
             "GuestVisit",
             serde_json::json!(Visit {
                 title: Some("Fix the flaky test".to_owned()),
+                label: "Guest 1".to_owned(),
             }),
+        ),
+        (
+            "guestDrive",
+            "GuestDrive[]",
+            serde_json::json!([
+                Drive {
+                    guest: Some("0123456789abcdef0123456789abcdef".to_owned()),
+                },
+                Drive { guest: None },
+            ]),
         ),
     ]
 }

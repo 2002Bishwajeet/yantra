@@ -201,6 +201,12 @@
   overflow-wrap: anywhere;
 }
 
+/* A guest's turn (ADR-0048 decision 6) is not the owner's, so it takes another tint. */
+.turn[data-who="you"][data-guest] .turn__text {
+  color: var(--md-sys-color-on-tertiary-container);
+  background: var(--md-sys-color-tertiary-container);
+}
+
 .turn__calls {
   display: flex;
   flex-direction: column;
@@ -809,6 +815,16 @@
   color: var(--md-sys-color-on-surface);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.chat__queued-from {
+  margin-right: 8px;
+  font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.chat__queued-more {
+  margin: 0;
 }
 
 /* ADR-0041: the agent's background tasks, each with a Stop that a thumb reaches. */

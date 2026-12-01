@@ -56,6 +56,8 @@
   padding-block: 16px;
 }
 
+/* The foot holds the field and one line for each thing above it, so the conversation keeps most
+   of a phone. What can be long is in the conversation, or behind the tray's button. */
 .guest__now {
   position: sticky;
   bottom: 0;
@@ -63,13 +65,45 @@
   background: var(--md-sys-color-surface-container);
 }
 
+/* A window this short is a phone with its keyboard up, or on its side: the foot scrolls with the page. */
+@media (max-height: 560px) {
+  .guest__now {
+    position: static;
+  }
+}
+
 .guest__foot {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
-.guest__foot p {
+/* The field, with what it does now above it and who the guest is under it. */
+.guest__compose {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.guest__compose > .m3-text {
+  padding-inline: 16px;
+}
+
+/* The reading column is the page's, so the kit's own caps do not narrow these. */
+.guest__foot :is(.composer, .comments, .chat__queued) {
+  max-width: none;
+  margin-inline: 0;
+}
+
+/* The queue has the foot's own colour, so its box adds no room: the foot's gap is its space, and
+   its text starts where the tray's does. */
+.guest__foot .chat__queued {
+  margin-bottom: 0;
+  padding: 0 16px;
+}
+
+.guest__foot p,
+.guest__waits p {
   margin: 0;
 }
 
@@ -78,13 +112,22 @@
   letter-spacing: var(--md-sys-typescale-title-medium-tracking);
 }
 
-/* What needs the owner is the one tinted surface on the page. */
+/* What needs the owner is the last thing in the conversation. */
 .guest__waits {
   gap: 6px;
-  margin-bottom: 6px;
   padding: 12px 16px;
-  border-radius: var(--md-sys-shape-corner-large-increased);
   overflow-wrap: anywhere;
+}
+
+/* The driving guest's tinted surface: the field under it starts a turn. */
+.guest__driving {
+  gap: 2px;
+  padding: 10px 16px;
+}
+
+.guest__waits,
+.guest__driving {
+  border-radius: var(--md-sys-shape-corner-large-increased);
   transition:
     opacity var(--md-sys-motion-duration-default-effects) var(--md-sys-motion-spring-default-effects),
     transform var(--md-sys-motion-duration-fast-spatial) var(--md-sys-motion-spring-fast-spatial);
@@ -103,7 +146,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .guest__waits {
+  .guest__waits,
+  .guest__driving {
     transition: none;
   }
 }

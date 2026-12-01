@@ -8,18 +8,21 @@ import {
   chatAttached,
   chatBranchDiff,
   chatCheckpoints,
+  chatComment,
   chatDiffFailed,
+  chatDriver,
   chatEvents,
   chatFailure,
   chatFrames,
   chatNotAttached,
+  chatNotDriver,
   chatNotLoggedIn,
   chatQueue,
   chatStopTaskFailed,
 } from '@/contract.gen'
 import { browser, daemon } from '@/screens/session/harness'
 import { AttachError, ChatError, IMAGE_LIMIT, PAUSES, chatAddress, frameOf, openChat, type ChatSocket } from './chat'
-import type { ChatBranchDiff, ChatQueue, ThreadEvent } from './thread'
+import type { ChatBranchDiff, ChatComment, ChatDriver, ChatQueue, ThreadEvent } from './thread'
 
 const settled = <T,>(check: () => T) => waitFor(check, { timeout: 5_000 })
 
@@ -36,6 +39,8 @@ function connect(url: string | ((after?: string) => string) = chatAddress({ kind
   const restarted = vi.fn()
   const diffs: ChatBranchDiff[] = []
   const queues: ChatQueue[] = []
+  const comments: ChatComment[] = []
+  const drivers: ChatDriver[] = []
   const socket = openChat(typeof url === 'string' ? () => url : url, {
     onEvent: (event) => events.push(event),
     onError: (error) => errors.push(error),
@@ -44,10 +49,12 @@ function connect(url: string | ((after?: string) => string) = chatAddress({ kind
     onRestart: restarted,
     onBranchDiff: (diff) => diffs.push(diff),
     onQueue: (queue) => queues.push(queue),
+    onComment: (comment) => comments.push(comment),
+    onDriver: (driver) => drivers.push(driver),
     pauses,
   })
   sockets.push(socket)
-  return { socket, events, errors, opened, dropped, restarted, diffs, queues }
+  return { socket, events, errors, opened, dropped, restarted, diffs, queues, comments, drivers }
 }
 
 beforeEach(async () => {
@@ -634,6 +641,40 @@ describe('the branch diff', () => {
     await settled(() => expect(queues).toEqual([chatQueue, { ...chatQueue, texts: [] }]))
     expect(events).toEqual([])
     expect(errors).toEqual([])
+  })
+
+  it('reads a comment and a driver, and neither is an event though each carries a thread id', () => {
+    expect(frameOf(JSON.stringify(chatComment))).toEqual(chatComment)
+    for (const driver of chatDriver) expect(frameOf(JSON.stringify(driver))).toEqual(driver)
+    expect(frameOf(JSON.stringify(chatNotDriver))).toEqual(chatNotDriver)
+
+    const comment = (change: object) => frameOf(JSON.stringify({ ...chatComment, ...change }))
+    for (const bad of [{ threadId: 7 }, { seq: '3' }, { seq: 1.5 }, { from: '' }, { from: null }, { text: null }]) {
+      expect(comment(bad), JSON.stringify(bad)).toBeNull()
+    }
+    const driver = (change: object) => frameOf(JSON.stringify({ ...chatDriver[0], ...change }))
+    for (const bad of [{ threadId: null }, { label: '' }, { label: 1 }, { label: undefined }]) {
+      expect(driver(bad), JSON.stringify(bad)).toBeNull()
+    }
+  })
+
+  it('hands a comment and a driver over, sends a comment, and types a turn that is not the driver’s', async () => {
+    const { socket, comments, drivers, events, errors, opened } = connect()
+    expect(socket.comment('too early')).toBe(false)
+    await settled(() => expect(opened).toHaveBeenCalled())
+    for (const frame of [chatDriver[0], chatComment, chatDriver[1]]) server.say(JSON.stringify(frame))
+    await settled(() => expect(drivers).toEqual(chatDriver))
+    expect(comments).toEqual([chatComment])
+    expect(events).toEqual([])
+
+    expect(socket.comment('Try the main branch')).toBe(true)
+    await settled(() => expect(server.heard).toHaveLength(1))
+    expect(JSON.parse((server.heard[0] as { text: string }).text)).toEqual(chatFrames.find((frame) => frame.type === 'comment'))
+
+    server.say(JSON.stringify(chatNotDriver))
+    await settled(() => expect(errors).toHaveLength(1))
+    expect([errors[0]?.kind, errors[0]?.retryable, errors[0]?.said]).toEqual(['notDriver', false, chatNotDriver.said])
+    expect(errors[0]?.describe()).toMatch(/^A guest has the controls/)
   })
 
   it('refuses a malformed queue as badFrame', async () => {
