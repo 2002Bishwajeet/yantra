@@ -53,6 +53,7 @@ Someone will put these in a shell script, so they are behaviour, not cosmetics.
 | `github logout` when no grant line is there | **0** | absence is the state asked for — `down`'s rule |
 | `github client-id --clear` when no client id line is there | **0** | absence is the state asked for — `down`'s rule |
 | `ssh-identity --machine m --user u` when ssh logs in to `m` as someone else | 1 | a block already in the config, or an owner's `Host *` above the new one, wins, so the verb did not do what it says. It names the account that wins, and it rewrites nothing (ADR-0009, ADR-0029) |
+| `join-script` on an account with no key | **0** | the read worked, which is `update --check`'s rule. The script prints with no key and stops when it runs, and stderr names `yantra ssh-identity`. It writes nothing (Y-852) |
 | `ls repos` with nothing matching `--search` | **0** | a reading: the count under the table says `0 of N`, which is a filter that kept nothing and not an empty account |
 | `room rm` on a room already gone | **0** | absence is the state asked for — `rm`'s rule. `DELETE /api/rooms/{room}` answers `{"removed": false}` for it |
 | `room new`, `ls`, `show`, `edit` or `rm` when yantrad refuses or cannot be reached | 1 | the daemon's words go to stderr. A bad room name is 1 before the daemon is asked, as `room resume` has it |

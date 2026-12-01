@@ -290,6 +290,9 @@ enum Command {
         user: Option<String>,
     },
     /// Print the join command's script, which a new machine pipes into `sh`
+    ///
+    /// It writes nothing. An account with no key gets a script with no key,
+    /// and is told to run `yantra ssh-identity`, which makes the key
     JoinScript,
     /// Say which build this is
     About,
@@ -2010,11 +2013,15 @@ fn ssh_join(machine: &str, user: &str) -> ExitCode {
     }
 }
 
+/// Said after the script, on stderr, so `> join.sh` still holds only the script.
+const JOIN_SCRIPT_NO_KEY: &str = "\
+yantra: this account has no ~/.ssh/id_yantra, so the script holds no key and stops when it runs.
+        Run `yantra ssh-identity`, then `yantra join-script` again.";
+
 /// `GET /join`'s bytes, made from this account's key and this machine's tailnet
 /// address. Only the script goes to stdout, so `> join.sh` is the script.
 async fn join_script() -> ExitCode {
     use yantra_core::inventory::{Inventory as _, Tailscale};
-    use yantra_core::join;
 
     let addresses = match Tailscale.addresses().await {
         Ok(addresses) => addresses,
@@ -2023,28 +2030,40 @@ async fn join_script() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let prepared = match identity::dir().and_then(|dir| identity::prepare_in(&dir, &[])) {
-        Ok(prepared) => prepared,
-        Err(err) => {
-            report_error(&err);
-            return ExitCode::FAILURE;
-        }
-    };
-    if prepared.generated {
-        eprintln!("key: {}, generated", prepared.key.display());
-    }
-    match join::daemon_address(&addresses)
-        .and_then(|d| join::script(d, &prepared.public_key, None, None))
+    match identity::dir()
+        .map_err(Into::into)
+        .and_then(|dir| join_script_in(&dir, &addresses))
     {
-        Ok(script) => {
+        Ok((script, has_key)) => {
             print!("{script}");
+            if !has_key {
+                eprintln!("{JOIN_SCRIPT_NO_KEY}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
-            report_error(&err);
+            report_error(err.as_ref());
             ExitCode::FAILURE
         }
     }
+}
+
+/// The script for the key in `dir`, and whether a key is there. It reads the
+/// key and writes nothing (Y-852); only `yantra ssh-identity` makes one.
+fn join_script_in(
+    dir: &Path,
+    addresses: &[std::net::IpAddr],
+) -> Result<(String, bool), Box<dyn std::error::Error>> {
+    use yantra_core::join;
+
+    let daemon = join::daemon_address(addresses)?;
+    Ok(match identity::describe_in(dir)? {
+        Some(identity) => (
+            join::script(daemon, &identity.public_key, None, None)?,
+            true,
+        ),
+        None => (join::script_without_key(daemon), false),
+    })
 }
 
 /// D2 §2's ssh row, the *Yantra prepares it, you finish* column, for every
@@ -5489,6 +5508,59 @@ mod tests {
                 .command,
             Some(Command::JoinScript)
         ));
+    }
+
+    fn join_scratch(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("yantra-join-script-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Y-852: the done condition of #931.
+    #[test]
+    fn join_script_with_no_key_prints_the_script_and_writes_nothing() {
+        let dir = join_scratch("no-key");
+        let addresses = [std::net::IpAddr::from([100, 64, 0, 1])];
+
+        let (script, has_key) = join_script_in(&dir, &addresses).expect("a script");
+
+        assert!(!has_key);
+        assert!(script.contains("KEY=''"), "{script}");
+        assert!(script.contains("DAEMON='100.64.0.1:7717'"), "{script}");
+        assert!(!dir.exists(), "the read made {}", dir.display());
+        assert!(JOIN_SCRIPT_NO_KEY.contains("yantra ssh-identity"));
+        assert!(JOIN_SCRIPT_NO_KEY.contains("~/.ssh/id_yantra"));
+    }
+
+    #[test]
+    fn join_script_with_a_key_carries_it_and_leaves_ssh_as_it_is() {
+        fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+            let mut files: Vec<_> = std::fs::read_dir(dir)
+                .expect("the scratch ~/.ssh")
+                .map(|entry| {
+                    let entry = entry.expect("an entry");
+                    let bytes = std::fs::read(entry.path()).expect("a file");
+                    (entry.file_name(), bytes)
+                })
+                .collect();
+            files.sort();
+            files
+        }
+        let dir = join_scratch("key");
+        let prepared = identity::prepare_in(&dir, &[]).expect("ssh-keygen makes a key");
+        let before = files(&dir);
+
+        let (script, has_key) =
+            join_script_in(&dir, &[std::net::IpAddr::from([100, 64, 0, 1])]).expect("a script");
+
+        assert!(has_key);
+        assert!(
+            script.contains(&format!("KEY='{}'", prepared.public_key)),
+            "{script}"
+        );
+        assert_eq!(files(&dir), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The three facts are the build's own, and the line under them names

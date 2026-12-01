@@ -83,6 +83,9 @@ daemon_curl() {
     fi
 }
 
+# Y-852: `yantra join-script` prints this script with no key when its account has none.
+[ -n "$KEY" ] ||
+    fail 'this script holds no key, because the account that printed it has none. Run "yantra ssh-identity" there, then print the script again.'
 [ "$(id -u)" -ne 0 ] ||
     fail "run this as the account Yantra is to log in as, not as root. It asks for sudo itself."
 command -v curl >/dev/null 2>&1 || fail "curl is not installed"
