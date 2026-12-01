@@ -74,13 +74,23 @@ pub fn script(
     if code.len() > 16 || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(Error::UnusableCode);
     }
-    Ok(SCRIPT
+    Ok(fill(daemon, public_key, socket, code))
+}
+
+/// The script for an account with no key (Y-852). `join.sh` stops at its
+/// empty `KEY`, so it joins nothing; a reader still gets every step.
+pub fn script_without_key(daemon: SocketAddr) -> String {
+    fill(daemon, "", "", "")
+}
+
+fn fill(daemon: SocketAddr, public_key: &str, socket: &str, code: &str) -> String {
+    SCRIPT
         .replace("__YANTRA_CODE__", code)
         .replace("__YANTRA_DAEMON__", &daemon.to_string())
         .replace("__YANTRA_KEY__", public_key)
         .replace("__YANTRA_VERSION__", crate::about::VERSION)
         .replace("__YANTRA_SOCKET__", socket)
-        .replace("__YANTRA_LOGIN_SERVER__", crate::tmux::LOGIN_SERVER))
+        .replace("__YANTRA_LOGIN_SERVER__", crate::tmux::LOGIN_SERVER)
 }
 
 #[cfg(test)]
@@ -261,6 +271,45 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// The script up to its first step, then `echo reached`. A test runs only
+    /// this, so a red run changes nothing on the machine it runs on.
+    fn before_any_step(script: &str) -> std::process::Output {
+        let cut = script
+            .find("[ \"$(id -u)\" -ne 0 ]")
+            .expect("join.sh checks the account before its first step");
+        std::process::Command::new("sh")
+            .args(["-c", &format!("{}echo reached\n", &script[..cut])])
+            .output()
+            .expect("sh is on every machine this builds on")
+    }
+
+    /// Y-852: `yantra join-script` prints this on an account with no key.
+    #[test]
+    fn a_script_with_no_key_stops_before_any_step() {
+        let daemon = SocketAddr::new(IpAddr::from([100, 64, 0, 1]), DAEMON_PORT);
+        let script = script_without_key(daemon);
+        assert!(script.contains("KEY=''"), "{script}");
+        assert!(script.contains("DAEMON='100.64.0.1:7717'"), "{script}");
+        assert!(!script.contains("__YANTRA_"), "a placeholder was left in");
+        let parsed = std::process::Command::new("sh")
+            .args(["-n", "-c", &script])
+            .output()
+            .expect("sh is on every machine this builds on");
+        assert!(parsed.status.success(), "{parsed:?}");
+
+        let out = before_any_step(&script);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("reached"));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("yantra ssh-identity"),
+            "{out:?}"
+        );
+
+        let with_key = before_any_step(&super::script(daemon, KEY, None, None).expect("a key"));
+        assert!(with_key.status.success(), "{with_key:?}");
+        assert_eq!(String::from_utf8_lossy(&with_key.stdout), "reached\n");
     }
 
     #[test]
