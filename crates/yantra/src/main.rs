@@ -4851,7 +4851,7 @@ mod tests {
         );
         assert_eq!(
             hint,
-            "ssh mac -t \"TERM=xterm-256color '/opt/homebrew/bin/tmux' -L yantra -N attach -t '=demo'\""
+            "ssh mac -t \"TERM=xterm-256color '/opt/homebrew/bin/tmux' -L yantra -N -u attach -t '=demo'\""
         );
     }
 
