@@ -16,10 +16,21 @@
 //! the caller's node with no thread, and this process's own session id, so
 //! two main agents on one machine are two members (ADR-0038 decision 2).
 //!
+//! **With no `--daemon` it speaks on `yantrad`'s socket on the hub**
+//! ([ADR-0049] decision 11). It asks `GET /api/delegated` once. For an
+//! account that holds a delegation, the task tools are Chat threads:
+//! `start_task` takes a workspace and a prompt, and the other five act on that
+//! thread through `/api/delegated`. A delegate gets no room tool and no
+//! `remove_task`, because the daemon opens neither to it.
+//!
+//! [ADR-0049]: ../../../docs/adr/0049-the-owner-delegates-chat-threads-to-a-hub-account.md
+//!
 //! JSON-RPC 2.0, one message per line. **Stdout carries protocol and nothing
 //! else**, because the client reads every byte there as a message.
 
+use std::cell::OnceCell;
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -36,9 +47,21 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// answer may take beyond that.
 const WAIT_SLACK: Duration = Duration::from_secs(30);
 
-/// Answers requests from `input` until it ends.
-pub fn serve(daemon: &str, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    let daemon = Daemon::new(daemon);
+/// Answers requests from `input` until it ends. `None` is yantrad's socket
+/// on this hub.
+pub fn serve(daemon: Option<&str>, input: impl BufRead, output: impl Write) -> io::Result<()> {
+    let daemon = match daemon {
+        Some(base) => Daemon::new(base),
+        None => Daemon::on(Path::new(crate::passkey::SOCKET)),
+    };
+    serve_through(&daemon, input, output)
+}
+
+fn serve_through(
+    daemon: &Daemon,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -49,7 +72,7 @@ pub fn serve(daemon: &str, mut input: impl BufRead, mut output: impl Write) -> i
         if line.trim_ascii().is_empty() {
             continue;
         }
-        if let Some(answer) = answer(&daemon, &line) {
+        if let Some(answer) = answer(daemon, &line) {
             writeln!(output, "{answer}")?;
             output.flush()?;
         }
@@ -80,7 +103,10 @@ fn answer(daemon: &Daemon, line: &[u8]) -> Option<Value> {
             )
         }
         "ping" => result(id, json!({})),
-        "tools/list" => result(id, json!({"tools": tools()})),
+        "tools/list" => result(
+            id,
+            json!({"tools": if daemon.lent() { lent_tools() } else { tools() }}),
+        ),
         "tools/call" => match call(daemon, params) {
             Ok(said) => result(id, said),
             Err(why) => error(id, INVALID_PARAMS, &why),
@@ -155,6 +181,109 @@ fn task_tools() -> Value {
     ])
 }
 
+/// The task tools as a delegate has them (ADR-0049 decision 11): each task
+/// is a Chat thread in a workspace the delegation names.
+fn lent_tools() -> Value {
+    let id = json!({"type": "object", "required": ["id"], "additionalProperties": false,
+                    "properties": {"id": {"type": "string", "description": "The thread id start_task returned"}}});
+    json!([
+        {"name": "start_task",
+         "description": "Open a Chat thread in a workspace that this account's delegation names, and start \
+                         Claude on the prompt. The thread is a new git worktree on the workspace's machine. \
+                         The owner sees the turn live in the dashboard and answers its permission requests. \
+                         Returns the thread id.",
+         "inputSchema": {"type": "object", "additionalProperties": false,
+             "required": ["workspace", "prompt"],
+             "properties": {
+                 "workspace": {"type": "string", "description": "The workspace's name"},
+                 "prompt": {"type": "string", "description": "The task, as Claude will read it: 16 KiB at most"},
+                 "issue": {"type": "string", "description": "An issue of the workspace's own repository, as owner/repo#number"}}}},
+        {"name": "task_status",
+         "description": "Read a thread's state (running, idle or gone), its branch, its pull request and \
+                         Claude's last message, as they were when its last turn ended.",
+         "inputSchema": id},
+        {"name": "list_tasks",
+         "description": "List the threads this account's delegation opened, with their state.",
+         "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}}},
+        {"name": "steer_task",
+         "description": "Send a thread a follow-up prompt. A running turn is not cut: the prompt waits for \
+                         its end, as the dashboard's composer does. An idle thread starts a new turn.",
+         "inputSchema": {"type": "object", "additionalProperties": false, "required": ["id", "prompt"],
+             "properties": {
+                 "id": id["properties"]["id"],
+                 "prompt": {"type": "string", "description": "What Claude reads next"}}}},
+        {"name": "wait_task",
+         "description": "Wait for a thread's turn to end, then return what task_status returns, with waitTimedOut. \
+                         A timeout does not stop the turn; wait again or read task_status.",
+         "inputSchema": {"type": "object", "additionalProperties": false, "required": ["id"],
+             "properties": {
+                 "id": id["properties"]["id"],
+                 "timeoutMs": {"type": "integer", "minimum": 0,
+                               "description": "How long to wait, in milliseconds: 60000 if left out, 600000 at most"}}}},
+        {"name": "cancel_task",
+         "description": "Stop a thread's turn. The thread and its worktree stay.",
+         "inputSchema": id},
+    ])
+}
+
+/// A delegate's tool call on the delegated routes: the daemon's answer, or
+/// why the call itself was malformed.
+fn lent_call(
+    daemon: &Daemon,
+    name: &str,
+    arguments: &Value,
+) -> Result<Result<String, String>, String> {
+    let thread = || -> Result<String, String> {
+        let id = arguments
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
+            .ok_or_else(|| format!("{name} needs the id start_task returned"))?;
+        Ok(format!("/api/delegated/threads/{id}"))
+    };
+    let text = |key: &str| -> Result<&Value, String> {
+        arguments
+            .get(key)
+            .filter(|value| value.as_str().is_some_and(|text| !text.trim().is_empty()))
+            .ok_or_else(|| format!("{name} needs `{key}`"))
+    };
+    Ok(match name {
+        "start_task" => {
+            let issue = arguments.get("issue").filter(|issue| issue.is_string());
+            let body = json!({"workspace": text("workspace")?, "prompt": text("prompt")?,
+                              "issue": issue});
+            daemon.send(Method::Post(Some(body)), "/api/delegated/threads")
+        }
+        "task_status" => daemon.send(Method::Get, &thread()?),
+        "list_tasks" => daemon.send(Method::Get, "/api/delegated/threads"),
+        "steer_task" => {
+            let body = json!({"prompt": text("prompt")?});
+            daemon.send(Method::Post(Some(body)), &format!("{}/prompt", thread()?))
+        }
+        "wait_task" => {
+            let path = format!("{}/wait{}", thread()?, timeout(arguments)?);
+            daemon.send(Method::Wait, &path)
+        }
+        "cancel_task" => daemon.send(Method::Post(None), &format!("{}/stop", thread()?)),
+        _ => Err(format!(
+            "a delegation has no tool `{name}`: it starts, steers, stops and reads its own Chat threads"
+        )),
+    })
+}
+
+/// `?timeoutMs=` for a wait, or nothing.
+fn timeout(arguments: &Value) -> Result<String, String> {
+    let ms = arguments
+        .get("timeoutMs")
+        .filter(|ms| !ms.is_null())
+        .map(|ms| {
+            ms.as_u64()
+                .ok_or("wait_task's `timeoutMs` is a whole number of milliseconds")
+        })
+        .transpose()?;
+    Ok(ms.map_or_else(String::new, |ms| format!("?timeoutMs={ms}")))
+}
+
 /// A tool's answer, or why the call itself was malformed.
 fn call(daemon: &Daemon, params: &Value) -> Result<Value, String> {
     let name = params
@@ -162,6 +291,12 @@ fn call(daemon: &Daemon, params: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or("tools/call needs a tool name")?;
     let arguments = params.get("arguments").unwrap_or(&Value::Null);
+    if daemon.lent() {
+        let said = lent_call(daemon, name, arguments)?;
+        let is_error = said.is_err();
+        let (Ok(text) | Err(text)) = said;
+        return Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}));
+    }
     if room::TOOLS.contains(&name) {
         room::call(name, arguments)?;
         let params = json!({"name": name, "arguments": arguments});
@@ -201,18 +336,7 @@ fn call(daemon: &Daemon, params: &Value) -> Result<Value, String> {
             daemon.send(Method::Post(Some(json!({"prompt": prompt}))), &path)
         }
         "wait_task" => {
-            let ms = arguments
-                .get("timeoutMs")
-                .filter(|ms| !ms.is_null())
-                .map(|ms| {
-                    ms.as_u64()
-                        .ok_or("wait_task's `timeoutMs` is a whole number of milliseconds")
-                })
-                .transpose()?;
-            let path = match ms {
-                Some(ms) => format!("/api/tasks/{}/wait?timeoutMs={ms}", task()?),
-                None => format!("/api/tasks/{}/wait", task()?),
-            };
+            let path = format!("/api/tasks/{}/wait{}", task()?, timeout(arguments)?);
             daemon.send(Method::Wait, &path)
         }
         "cancel_task" => daemon.send(Method::Post(None), &format!("/api/tasks/{}/stop", task()?)),
@@ -321,9 +445,13 @@ enum Method {
 struct Daemon {
     base: String,
     agent: ureq::Agent,
+    /// yantrad's socket on this hub, which is used in place of `base`.
+    socket: Option<PathBuf>,
     session: String,
     /// The agent token the daemon gave this session (ADR-0044 decision 12).
     token: Option<String>,
+    /// Whether this account holds a delegation, asked once on the socket.
+    lent: OnceCell<bool>,
 }
 
 /// Where a session the daemon started finds its agent token.
@@ -339,11 +467,48 @@ impl Daemon {
         Self {
             base: base.trim_end_matches('/').to_owned(),
             agent,
+            socket: None,
             session: room::session_id().unwrap_or_default(),
             token: std::env::var(TOKEN_ENV)
                 .ok()
                 .filter(|token| !token.is_empty()),
+            lent: OnceCell::new(),
         }
+    }
+
+    /// The daemon behind the socket at `socket`, where the kernel names the
+    /// account and no token is sent.
+    fn on(socket: &Path) -> Self {
+        Self {
+            base: format!("unix:{}", socket.display()),
+            socket: Some(socket.to_owned()),
+            token: None,
+            ..Self::new("")
+        }
+    }
+
+    /// Whether the account on the socket holds a delegation (ADR-0049
+    /// decision 11). A daemon reached by address has no delegate.
+    fn lent(&self) -> bool {
+        *self.lent.get_or_init(|| {
+            self.socket.is_some() && self.send(Method::Get, "/api/delegated").is_ok()
+        })
+    }
+
+    /// One request on the socket, in [`Self::send`]'s words.
+    fn on_socket(&self, socket: &Path, method: Method, path: &str) -> Result<String, String> {
+        let session = [("mcp-session-id", self.session.as_str())];
+        let (verb, headers, body, within): (_, &[_], _, _) = match method {
+            Method::Get => ("GET", &[], None, TIMEOUT),
+            Method::Wait => ("GET", &[], None, delegate::WAIT_LIMIT + WAIT_SLACK),
+            Method::Delete => ("DELETE", &[], None, TIMEOUT),
+            Method::Post(body) => ("POST", &[], body, crate::passkey::START_WITHIN),
+            Method::Patch(body) => ("PATCH", &[], Some(body), TIMEOUT),
+            Method::Mcp(body) => ("POST", &session, Some(body), TIMEOUT),
+        };
+        let body = body.map(|body| body.to_string());
+        crate::passkey::request(socket, verb, path, headers, body.as_deref(), within)
+            .and_then(crate::passkey::answered)
     }
 
     fn authed<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
@@ -372,6 +537,9 @@ impl Daemon {
 
     /// The daemon's answer, or what went wrong in words the main agent can act on.
     fn send(&self, method: Method, path: &str) -> Result<String, String> {
+        if let Some(socket) = &self.socket {
+            return self.on_socket(socket, method, path);
+        }
         let url = format!("{}{path}", self.base);
         let sent = match method {
             Method::Get => self.authed(self.agent.get(&url)).call(),
@@ -595,7 +763,7 @@ mod tests {
         let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
         tokio::task::spawn_blocking(move || {
             let mut output = Vec::new();
-            serve(&daemon, input.as_bytes(), &mut output).expect("stdin ends cleanly");
+            serve(Some(&daemon), input.as_bytes(), &mut output).expect("stdin ends cleanly");
             String::from_utf8(output)
                 .expect("UTF-8")
                 .lines()
@@ -711,7 +879,7 @@ mod tests {
         );
         let output = tokio::task::spawn_blocking(move || {
             let mut output = Vec::new();
-            serve(&daemon, input.as_slice(), &mut output).map(|()| output)
+            serve(Some(&daemon), input.as_slice(), &mut output).map(|()| output)
         })
         .await
         .expect("the server thread")
@@ -886,7 +1054,7 @@ mod tests {
             .collect::<String>();
         let answers: Vec<Value> = tokio::task::spawn_blocking(move || {
             let mut output = Vec::new();
-            serve(&daemon, input.as_bytes(), &mut output).expect("stdin ends cleanly");
+            serve(Some(&daemon), input.as_bytes(), &mut output).expect("stdin ends cleanly");
             String::from_utf8(output)
                 .expect("UTF-8")
                 .lines()
@@ -1109,6 +1277,139 @@ mod tests {
             said[1],
             Err("yantrad answered 404: no thread 9z".to_owned())
         );
+    }
+
+    /// A stub of yantrad's socket. With `lent`, the account holds a
+    /// delegation; with none, it is this machine's owner. Every other route
+    /// answers what it heard.
+    async fn fake_socket(label: &str, lent: bool) -> PathBuf {
+        let heard = |method: &'static str| {
+            move |uri: axum::http::Uri, body: String| async move {
+                let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                json!({"method": method, "path": uri.to_string(), "body": body}).to_string()
+            }
+        };
+        let own = move || async move {
+            if lent {
+                (StatusCode::OK, r#"{"account":"biswa","workspaces":["web"]}"#.to_owned())
+            } else {
+                (StatusCode::FORBIDDEN, "these routes serve an account that holds a delegation".to_owned())
+            }
+        };
+        let app = Router::new()
+            .route("/api/delegated", get(own))
+            .fallback(axum::routing::get(heard("GET")).post(heard("POST")).delete(heard("DELETE")));
+        let path = std::env::temp_dir().join(format!("yantra-mcp-{label}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("a socket");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        path
+    }
+
+    /// One tool call through the socket at `socket`: the result, and its text as JSON.
+    async fn on_socket(socket: PathBuf, name: &str, arguments: Value) -> (Value, Value) {
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}});
+        let answered = tokio::task::spawn_blocking(move || {
+            let mut output = Vec::new();
+            let input = format!("{line}\n");
+            serve_through(&Daemon::on(&socket), input.as_bytes(), &mut output).expect("stdin ends");
+            serde_json::from_slice::<Value>(&output).expect("one JSON line")
+        })
+        .await
+        .expect("the server thread");
+        let result = answered["result"].clone();
+        let said = result["content"][0]["text"].as_str();
+        let heard = said.and_then(|said| serde_json::from_str(said).ok());
+        let heard = heard.unwrap_or(Value::Null);
+        (result, heard)
+    }
+
+    /// ADR-0049 decision 11: for a delegate, the task tools are Chat threads
+    /// on the delegated routes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delegates_task_tools_map_to_the_delegated_routes() {
+        let socket = fake_socket("lent", true).await;
+        let call = async |name: &str, arguments: Value| {
+            let (result, heard) = on_socket(socket.clone(), name, arguments).await;
+            assert_eq!(result["isError"], false, "{name}: {result}");
+            (heard["method"].as_str().map(str::to_owned), heard["path"].clone(), heard["body"].clone())
+        };
+        let post = Some("POST".to_owned());
+        let get = Some("GET".to_owned());
+
+        let (method, path, body) = call("start_task", json!({"workspace": "web", "prompt": "fix it"})).await;
+        assert_eq!((method, path), (post.clone(), json!("/api/delegated/threads")));
+        assert_eq!(body, json!({"workspace": "web", "prompt": "fix it", "issue": null}));
+        let (_, _, body) = call("start_task", json!({"workspace": "web", "prompt": "fix it", "issue": "o/r#7"})).await;
+        assert_eq!(body["issue"], "o/r#7");
+
+        let (method, path, _) = call("task_status", json!({"id": "0a1b"})).await;
+        assert_eq!((method, path), (get.clone(), json!("/api/delegated/threads/0a1b")));
+        let (method, path, _) = call("list_tasks", json!({})).await;
+        assert_eq!((method, path), (get.clone(), json!("/api/delegated/threads")));
+        let (method, path, body) = call("steer_task", json!({"id": "0a1b", "prompt": "and the docs"})).await;
+        assert_eq!((method, path), (post.clone(), json!("/api/delegated/threads/0a1b/prompt")));
+        assert_eq!(body, json!({"prompt": "and the docs"}));
+        let (method, path, _) = call("wait_task", json!({"id": "0a1b", "timeoutMs": 250})).await;
+        assert_eq!((method, path), (get, json!("/api/delegated/threads/0a1b/wait?timeoutMs=250")));
+        let (method, path, _) = call("cancel_task", json!({"id": "0a1b"})).await;
+        assert_eq!((method, path), (post, json!("/api/delegated/threads/0a1b/stop")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delegate_has_six_tools_and_no_room_and_no_remove() {
+        let socket = fake_socket("tools", true).await;
+        let listed = tokio::task::spawn_blocking({
+            let socket = socket.clone();
+            move || {
+                let mut output = Vec::new();
+                let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+                serve_through(&Daemon::on(&socket), input.as_bytes(), &mut output).expect("stdin ends");
+                serde_json::from_slice::<Value>(&output).expect("one JSON line")
+            }
+        })
+        .await
+        .expect("the server thread");
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["start_task", "task_status", "list_tasks", "steer_task", "wait_task", "cancel_task"]
+        );
+        let start = &listed["result"]["tools"][0]["inputSchema"];
+        assert_eq!(start["required"], json!(["workspace", "prompt"]));
+        for field in ["machine", "harness", "repo", "mode", "model"] {
+            assert!(start["properties"].get(field).is_none(), "{field}");
+        }
+
+        for (name, arguments) in [("remove_task", json!({"id": "0a1b"})), ("room_info", json!({}))] {
+            let (result, _) = on_socket(socket.clone(), name, arguments).await;
+            assert_eq!(result["isError"], true, "{name}: {result}");
+            assert!(text(&result).contains("a delegation has no tool"), "{result}");
+        }
+        let (result, _) = on_socket(socket.clone(), "start_task", json!({"workspace": "web"})).await;
+        assert!(result.is_null(), "a call with no prompt is malformed, not sent");
+    }
+
+    /// The owner's account on the socket holds no delegation, so its tools
+    /// are ADR-0033's tasks, sent on the socket.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_socket_with_no_delegation_serves_the_task_tools() {
+        let socket = fake_socket("owner", false).await;
+
+        let (result, heard) = on_socket(socket.clone(), "task_status", json!({"id": "ab12cd34"})).await;
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(heard["path"], "/api/tasks/ab12cd34");
+
+        let gone = std::env::temp_dir().join("yantra-mcp-no-such.sock");
+        let (result, _) = on_socket(gone, "list_tasks", json!({})).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(text(&result).contains("run this on the hub"), "{result}");
     }
 
     /// ADR-0044 decision 12: a session's token rides every request as a

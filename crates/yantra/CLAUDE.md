@@ -56,6 +56,9 @@ Someone will put these in a shell script, so they are behaviour, not cosmetics.
 | `room rm` on a room already gone | **0** | absence is the state asked for — `rm`'s rule. `DELETE /api/rooms/{room}` answers `{"removed": false}` for it |
 | `room new`, `ls`, `show`, `edit` or `rm` when yantrad refuses or cannot be reached | 1 | the daemon's words go to stderr. A bad room name is 1 before the daemon is asked, as `room resume` has it |
 | `mcp`, when stdin ends | **0** | an MCP client closes the server by closing its stdin. A daemon that refuses or cannot be reached is a tool result with `isError`, not an exit, because the client is still talking. Only a stdout that cannot be written is 1 |
+| `chat new --prompt`, `chat send` or `chat stop`, when yantrad refuses or cannot be reached | 1 | the daemon's words go to stderr: no delegation, a workspace or a thread outside it, or a limit that is reached. With no socket, the error says to run it on the hub ([ADR-0049](../../docs/adr/0049-the-owner-delegates-chat-threads-to-a-hub-account.md)) |
+| `chat stop` on a thread with no turn | **0** | absence is the state asked for. It prints the thread's state |
+| `delegation revoke` on an account that holds no delegation | 1 | the daemon answers 404, as it does to `session revoke` for an id it does not have |
 | `why`, when no machine has a fresh beat | 1 | R5 fails fast: nothing can be placed. The rejections still print. A daemon that cannot be reached or answers badly, and a missing workspace, are 1 too |
 | `history stage`, unless every transcript has a current redacted copy | 1 | `doctor`'s rule, so a timer's failure shows. A file it could not stage is named on stderr, and no `gitleaks` on PATH stages nothing ([ADR-0032](../../docs/adr/0032-the-appliance-keeps-the-conversation-history-encrypted.md)) |
 | `history extract`, unless the rows are written and every transcript was read | 1 | `history stage`'s rule, so a partial answer shows. No `gitleaks` on PATH, a failed scan, a folder it cannot read and an output it cannot write each write nothing. A row gitleaks still finds a secret in, or every row of a transcript with a finding in no row, is dropped and named on stderr as a bug against Y-430 |
@@ -74,6 +77,23 @@ decides *before* handing over — the workspace exists, a session exists, `TERM`
 terminal — and each of those is a normal exit 1. `exec` rather than spawn-and-wait is deliberate:
 a supervising parent would have to forward `SIGWINCH`, relay signals and reap a child to add nothing.
 **`dash` spawns `ssh` and waits for it instead**, because the dashboard must come back after the detach; the child shares the tty, so `SIGWINCH` reaches it with no forwarding.
+
+## The verbs on the hub's socket
+
+`passkey`, `session` and `delegation` speak HTTP on `/run/yantra/yantrad.sock`, where the kernel
+names the account ([`passkey.rs`](src/passkey.rs)). Three more verbs use it since
+[ADR-0049](../../docs/adr/0049-the-owner-delegates-chat-threads-to-a-hub-account.md) decision 11:
+
+- **`chat new <workspace> --prompt …`, `chat send <thread> --prompt …` and `chat stop <thread>`** are
+  for an account that holds a delegation. `--issue` is optional with `--prompt`. With no `--prompt`,
+  `chat new` is still the library call that uses the account's own ssh.
+- **`mcp` with no `--daemon`** uses the socket. It asks `GET /api/delegated` once. For a delegate,
+  `start_task` takes `workspace` and `prompt`, and the other five task tools act on that Chat thread.
+  A delegate has no room tool and no `remove_task`.
+- **`delegation list` and `delegation revoke <account>`** are the owner's. No verb makes a
+  delegation: the owner approves one in the dashboard with a passkey tap (decision 3).
+
+A prompt is never printed back, and no verb reads it from a file or from stdin yet.
 
 ## Saying things
 

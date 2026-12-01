@@ -304,11 +304,13 @@ enum Command {
         channel: Option<update::Channel>,
     },
     /// Serve MCP on stdin and stdout, so a main agent can delegate tasks
-    /// through yantrad (ADR-0033)
+    /// through yantrad (ADR-0033). With no --daemon it uses yantrad's socket
+    /// on the hub, where an account with a delegation starts Chat threads
+    /// (ADR-0049)
     Mcp {
         /// yantrad's address, such as http://appliance:7717
         #[arg(long)]
-        daemon: String,
+        daemon: Option<String>,
     },
     /// The owner's passkeys, on the hub (ADR-0044). Run as the yantra
     /// account: sudo -u yantra yantra passkey code
@@ -320,6 +322,12 @@ enum Command {
     Session {
         #[command(subcommand)]
         action: SessionAction,
+    },
+    /// The hub accounts the owner lent Chat threads to, on the hub
+    /// (ADR-0049). The owner approves one in the dashboard, with a passkey
+    Delegation {
+        #[command(subcommand)]
+        action: DelegationAction,
     },
     /// The dashboard layout yantrad serves, in ~/.config/yantra/dashboard.json
     Layout {
@@ -363,8 +371,8 @@ impl Command {
     /// The yantrad a command names, which is the one its version is checked against.
     fn daemon(&self) -> Option<&str> {
         match self {
-            Self::Mcp { daemon }
-            | Self::Why { daemon, .. }
+            Self::Mcp { daemon } => daemon.as_deref(),
+            Self::Why { daemon, .. }
             | Self::Dash { daemon, .. }
             | Self::Room {
                 action:
@@ -413,13 +421,15 @@ enum GithubAction {
 #[derive(Debug, Subcommand)]
 enum ChatAction {
     /// Open a thread from a GitHub issue, and print the issue as a draft
-    /// prompt. With --home, start Claude in a machine's home folder instead
+    /// prompt. With --prompt, yantrad on this hub opens the thread and starts
+    /// its first turn, for an account that holds a delegation. With --home,
+    /// start Claude in a machine's home folder instead
     New {
         /// Workspace name, without the `.toml`
         #[arg(required_unless_present = "home")]
         workspace: Option<String>,
         /// The issue, as owner/repo#number
-        #[arg(long, required_unless_present = "home", conflicts_with = "home")]
+        #[arg(long, required_unless_present_any = ["home", "prompt"], conflicts_with = "home")]
         issue: Option<github::IssueRef>,
         /// Chat in this machine's home folder, with no workspace, worktree or
         /// checkpoint
@@ -429,9 +439,22 @@ enum ChatAction {
         /// keeps a home thread
         #[arg(long, requires = "home")]
         daemon: Option<String>,
-        /// The home thread's first prompt
-        #[arg(long, requires = "home")]
+        /// The thread's first prompt
+        #[arg(long)]
         prompt: Option<String>,
+    },
+    /// Send a prompt to a thread that this account's delegation opened, on
+    /// the hub: it starts a turn, or steers the turn that runs
+    Send {
+        /// The thread's id, as `yantra chat new --prompt` printed it
+        thread: String,
+        #[arg(long)]
+        prompt: String,
+    },
+    /// Stop the turn of a thread that this account's delegation opened
+    Stop {
+        /// The thread's id
+        thread: String,
     },
     /// List the workspace's threads with each one's issue and PR
     Ls {
@@ -519,6 +542,18 @@ enum SessionAction {
     Read {
         /// A name for it, as `yantra passkey list` will show it
         name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DelegationAction {
+    /// List each delegation with its uses and its refused calls
+    List,
+    /// End an account's delegation now. Its next request is refused, its
+    /// running turns stop, and its threads stay
+    Revoke {
+        /// The account, as `yantra delegation list` shows it
+        account: String,
     },
 }
 
@@ -776,12 +811,36 @@ async fn main() -> ExitCode {
             (_, _, Some(machine), Some(daemon), Some(prompt)) => {
                 chat_new_home(daemon, machine, prompt).await
             }
+            (Some(workspace), issue, None, None, Some(prompt)) => {
+                let issue = issue.map(|issue| issue.to_string());
+                let body = serde_json::json!({"workspace": workspace, "prompt": prompt,
+                                              "issue": issue});
+                hub_post("/api/delegated/threads", &body)
+            }
             (Some(workspace), Some(issue), ..) => chat_new(&workspace, &issue).await,
             _ => {
-                eprintln!("yantra: chat new takes a workspace and --issue, or --home");
+                eprintln!(
+                    "yantra: chat new takes a workspace with --issue or --prompt, or --home"
+                );
                 ExitCode::FAILURE
             }
         },
+        Some(Command::Chat {
+            action: ChatAction::Send { thread, prompt },
+        }) => hub_post(
+            &format!(
+                "/api/delegated/threads/{}/prompt",
+                passkey::segment(&thread)
+            ),
+            &serde_json::json!({"prompt": prompt}),
+        ),
+        Some(Command::Chat {
+            action: ChatAction::Stop { thread },
+        }) => hub_call(
+            "POST",
+            &format!("/api/delegated/threads/{}/stop", passkey::segment(&thread)),
+            passkey::delegated,
+        ),
         Some(Command::Chat {
             action: ChatAction::Ls { workspace },
         }) => chat_ls(&workspace).await,
@@ -876,6 +935,20 @@ async fn main() -> ExitCode {
             "POST",
             &format!("/api/sessions/read/{}", passkey::segment(&name)),
             passkey::read_only,
+        ),
+        Some(Command::Delegation {
+            action: DelegationAction::List,
+        }) => hub_call("GET", "/api/delegations", passkey::delegations),
+        Some(Command::Delegation {
+            action: DelegationAction::Revoke { account },
+        }) => hub_call(
+            "DELETE",
+            &format!("/api/delegations/{}", passkey::segment(&account)),
+            |_| {
+                Ok(format!(
+                    "revoked the delegation of {account}: its turns stop and its threads stay"
+                ))
+            },
         ),
         Some(Command::Room {
             action: RoomAction::Resume { room, daemon },
@@ -1054,9 +1127,13 @@ fn layout_set(file: &Path) -> ExitCode {
 }
 
 /// Exits 0 when stdin ends, which is how an MCP client closes the server.
-async fn serve_mcp(daemon: String) -> ExitCode {
+async fn serve_mcp(daemon: Option<String>) -> ExitCode {
     let served = tokio::task::spawn_blocking(move || {
-        mcp::serve(&daemon, std::io::stdin().lock(), std::io::stdout().lock())
+        mcp::serve(
+            daemon.as_deref(),
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+        )
     })
     .await;
     match served {
@@ -1078,7 +1155,17 @@ fn hub_call(
     path: &str,
     done: impl FnOnce(&str) -> Result<String, String>,
 ) -> ExitCode {
-    match passkey::call(Path::new(passkey::SOCKET), method, path).and_then(|body| done(&body)) {
+    said(passkey::call(Path::new(passkey::SOCKET), method, path).and_then(|body| done(&body)))
+}
+
+/// A delegate's prompt on the hub's socket, and the thread it reached.
+fn hub_post(path: &str, body: &serde_json::Value) -> ExitCode {
+    let sent = passkey::post(Path::new(passkey::SOCKET), path, body);
+    said(sent.and_then(|body| passkey::delegated(&body)))
+}
+
+fn said(answer: Result<String, String>) -> ExitCode {
+    match answer {
         Ok(said) => {
             println!("{}", said.trim_end());
             ExitCode::SUCCESS
@@ -3829,9 +3916,59 @@ mod tests {
             .expect("`mcp --daemon <url>` parses");
         assert!(matches!(
             parsed.command,
-            Some(Command::Mcp { daemon }) if daemon == "http://x:7717"
+            Some(Command::Mcp { daemon: Some(daemon) }) if daemon == "http://x:7717"
         ));
-        assert!(Cli::try_parse_from(["yantra", "mcp"]).is_err());
+        // ADR-0049 decision 11: with no daemon it uses the hub's socket.
+        let parsed = Cli::try_parse_from(["yantra", "mcp"]).expect("`mcp` alone parses");
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Mcp { daemon: None })
+        ));
+    }
+
+    /// ADR-0049 decisions 11 and 13: the verbs a delegate and the owner type
+    /// on the hub.
+    #[test]
+    fn the_delegation_verbs_parse() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["yantra"].iter().chain(args)).map(|parsed| parsed.command)
+        };
+
+        assert!(matches!(
+            parse(&["chat", "new", "site", "--prompt", "fix it"]),
+            Ok(Some(Command::Chat {
+                action: ChatAction::New { workspace: Some(workspace), issue: None, home: None, daemon: None, prompt: Some(prompt) },
+            })) if workspace == "site" && prompt == "fix it"
+        ));
+        assert!(matches!(
+            parse(&["chat", "new", "site", "--issue", "o/r#7", "--prompt", "fix it"]),
+            Ok(Some(Command::Chat {
+                action: ChatAction::New { issue: Some(issue), prompt: Some(_), .. },
+            })) if issue.to_string() == "o/r#7"
+        ));
+        assert!(matches!(
+            parse(&["chat", "send", "0a1b", "--prompt", "and the docs"]),
+            Ok(Some(Command::Chat { action: ChatAction::Send { thread, prompt } }))
+                if thread == "0a1b" && prompt == "and the docs"
+        ));
+        assert!(parse(&["chat", "send", "0a1b"]).is_err(), "a prompt is needed");
+        assert!(matches!(
+            parse(&["chat", "stop", "0a1b"]),
+            Ok(Some(Command::Chat { action: ChatAction::Stop { thread } })) if thread == "0a1b"
+        ));
+        assert!(matches!(
+            parse(&["delegation", "list"]),
+            Ok(Some(Command::Delegation { action: DelegationAction::List }))
+        ));
+        assert!(matches!(
+            parse(&["delegation", "revoke", "biswa"]),
+            Ok(Some(Command::Delegation { action: DelegationAction::Revoke { account } }))
+                if account == "biswa"
+        ));
+        assert!(parse(&["delegation", "revoke"]).is_err());
+        // No CLI verb makes a delegation (decision 3).
+        assert!(parse(&["delegation", "approve", "biswa"]).is_err());
+        assert!(parse(&["delegation", "new", "biswa"]).is_err());
     }
 
     #[test]
@@ -5867,13 +6004,6 @@ mod tests {
             Cli::try_parse_from(["yantra", "chat", "new", "--home", "box", "--prompt", "hi"])
                 .is_err(),
             "no daemon"
-        );
-        assert!(
-            Cli::try_parse_from([
-                "yantra", "chat", "new", "site", "--issue", "o/r#7", "--prompt", "hi"
-            ])
-            .is_err(),
-            "a prompt is for --home"
         );
     }
 
