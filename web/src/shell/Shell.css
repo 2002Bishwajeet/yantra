@@ -398,8 +398,10 @@
   .shell__fab { view-transition-name: shell-fab; }
   .shell__rail-fab { view-transition-name: shell-rail-fab; }
 
+  /* The UA blends the two root images with plus-lighter; two opaque images
+     would add up and flash the background. */
   &::view-transition-old(root),
-  &::view-transition-new(root),
+  &::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
   &::view-transition-group(shell-main) { animation: none; }
 }
 

@@ -170,19 +170,7 @@ test.describe('a Settings category change with motion', () => {
   test('swaps the detail pane and leaves the list, bar and rail still', async ({ page, size }) => {
     test.skip(size === 'phone', 'a phone draws the list and the detail as separate pages')
     await scenario(page, 'busy')
-    await page.addInitScript(() => {
-      const seen: string[] = []
-      Object.assign(window, { pseudos: seen })
-      const start = document.startViewTransition.bind(document)
-      document.startViewTransition = ((arg: unknown) => {
-        const run = start(arg as never)
-        void run.ready.then(() => {
-          for (const a of document.getAnimations())
-            seen.push((a.effect as KeyframeEffect).pseudoElement ?? '')
-        })
-        return run
-      }) as typeof document.startViewTransition
-    })
+    await watchPseudos(page)
     await page.goto('/settings/general')
     const list = page.getByRole('navigation', { name: 'Settings' })
     await expect(page.getByRole('heading', { level: 2, name: 'General' })).toBeVisible()
