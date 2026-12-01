@@ -49,6 +49,8 @@ const VICTIM: &str = "sleep 300";
 const BEFORE: &str = "before-the-drop";
 const AFTER: &str = "while-nobody-looked";
 const ON_THE_ALTERNATE_SCREEN: &str = "an-agents-tui";
+/// What an agent's TUI draws its borders and its logo with.
+const BOX_DRAWING: &str = "╭─╮ ✻";
 /// smcup for `xterm-256color`: the client's alternate screen, taken by the
 /// attaching tmux before it draws anything.
 const SMCUP: &str = "\u{1b}[?1049h";
@@ -232,6 +234,17 @@ impl Lab {
         Ok(())
     }
 
+    /// Typed as ASCII octal, so the characters reach the screen only in what the
+    /// pane prints and never in the echo of the keys.
+    async fn print_box_drawing(&self) -> Result<()> {
+        self.ask(&format!(
+            r#"send-keys -t '{}' 'printf "\342\225\255\342\224\200\342\225\256 \342\234\273\n"' Enter"#,
+            self.pane
+        ))
+        .await?;
+        Ok(())
+    }
+
     async fn victim_is_running(&self) -> Result<bool> {
         Ok(self.ssh.exec("pgrep -x sleep").await?.success())
     }
@@ -407,13 +420,16 @@ fn merge_into(seen: &Arc<Mutex<Vec<u8>>>, mut reader: Box<dyn Read + Send>) {
 /// remote tmux drew rather than on bytes having arrived at all.
 async fn screen_showing(terminal: &mut Terminal, wanted: &str) -> Result<String> {
     let deadline = Instant::now() + PATIENCE;
+    // Decoded whole each time: one character can arrive split across two reads.
+    let mut bytes = Vec::new();
     let mut seen = String::new();
     while Instant::now() < deadline {
         match tokio::time::timeout(deadline - Instant::now(), terminal.read()).await {
-            Ok(Some(bytes)) => seen.push_str(&String::from_utf8_lossy(&bytes)),
+            Ok(Some(read)) => bytes.extend(read),
             Ok(None) => bail!("the terminal ended before it drew `{wanted}`: {seen:?}"),
             Err(_) => break,
         }
+        seen = String::from_utf8_lossy(&bytes).into_owned();
         if seen.contains(wanted) {
             return Ok(seen);
         }
@@ -550,6 +566,21 @@ async fn a_full_screen_application_is_drawn_again_too() -> Result<()> {
     drop(first);
     let mut second = pty::on(&lab.ssh, &lab.plan(), cells(WINDOW))?;
     screen_showing(&mut second, ON_THE_ALTERNATE_SCREEN).await?;
+    Ok(())
+}
+
+/// **Y-855: an ssh command has no locale, and a tmux client with none draws each
+/// character outside ASCII as `_`.** The pane holds the real characters either
+/// way; `-u` in [`attach::remote_command`] is what lets them reach this end.
+#[tokio::test]
+async fn the_far_side_draws_unicode_and_not_underscores() -> Result<()> {
+    let Some(lab) = Lab::start("unicode").await? else {
+        return Ok(());
+    };
+    let mut terminal = pty::on(&lab.ssh, &lab.plan(), cells(WINDOW))?;
+    screen_showing(&mut terminal, PROMPT).await?;
+    lab.print_box_drawing().await?;
+    screen_showing(&mut terminal, BOX_DRAWING).await?;
     Ok(())
 }
 

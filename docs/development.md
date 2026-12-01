@@ -227,6 +227,24 @@ branch `yantra/<id>`, and `remove_task` deletes both. A task answers its agent's
 with "allow once". The harness must already be logged in on that machine. The daemon keeps tasks in
 memory, so after a restart it forgets them and their worktrees stay on the machine.
 
+`start_task` takes five harnesses: `claude`, `codex`, `gemini`, `grok` and `opencode`. A `claude`
+task differs from the other four (Y-849):
+
+- Only the owner starts one. A Chat turn's token gets 403. `yantra mcp` sends no session cookie,
+  so the daemon names it the owner only on the hub's socket
+  ([ADR-0042](adr/0042-the-proxy-hop-is-proved-by-the-kernel.md)). `yantra mcp` speaks TCP today,
+  so it needs a proxy to that socket, as the build loop's walk uses. Y-848 gives it the socket
+  ([ADR-0049](adr/0049-the-owner-delegates-chat-threads-to-a-hub-account.md) decision 11).
+- It is a Chat thread. The machine needs a workspace on the task's repository, and the answer
+  names it as `workspace`. With no such workspace the answer is 400. Make the workspace first.
+- Its worktree is the thread's, at `~/.yantra/worktrees/chat/<workspace>/<id>`.
+- The daemon answers none of its permission requests. The owner answers each one in Chat, and the
+  task stays `running` until then. With no Chat tab on the thread, each request sends the owner
+  one notification.
+- `steer_task` does not cancel the running turn. Its prompt waits for that turn to end.
+- A later turn in the thread, also one the owner types in Chat, makes the task `running` again.
+- `remove_task` removes the Chat thread.
+
 ## The dashboard over HTTPS
 
 `yantrad` speaks plain HTTP and will keep doing so. TLS is `tailscale serve`'s job: it already holds

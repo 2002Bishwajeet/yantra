@@ -119,3 +119,21 @@ async fn a_path_with_a_space_survives_the_shell() -> Result<()> {
     );
     Ok(())
 }
+
+/// #930: `clone --into '~/…'` lands under the machine's home, so `probe` reads
+/// the same `~/…` there, and `expand_on` gives the absolute form `new` writes.
+#[tokio::test]
+async fn a_path_under_home_is_completed_by_the_machine() -> Result<()> {
+    let Some((_fixture, ssh)) = lab("probe-tilde").await? else {
+        return Ok(());
+    };
+    ssh.exec(r#"mkdir -p "$HOME/probe-tilde""#).await?;
+
+    let found = probe::probe_on(&ssh, "fixture", "~/probe-tilde").await?;
+    assert!(found.exists, "{found:?}");
+    assert_eq!(
+        probe::expand_on(&ssh, "~/probe-tilde").await?,
+        format!("/home/{USER}/probe-tilde")
+    );
+    Ok(())
+}

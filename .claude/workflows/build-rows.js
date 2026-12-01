@@ -1,6 +1,6 @@
 export const meta = {
   name: 'build-rows',
-  description: 'Build open tracker rows unattended: rank, build, verify, review, simplify, merge (CLAUDE.md §B7)',
+  description: 'Build open tracker rows unattended: rank, build, verify, review, simplify, merge (docs/build-loop.md)',
   whenToUse: 'The owner wants open tracker rows built and merged without reviewing each one',
   phases: [
     { title: 'Look', detail: 'read the real box with the read-only session, and add a row for each wrong state' },
@@ -13,14 +13,17 @@ export const meta = {
   ],
 }
 
-// args: { today: 'YYYY-MM-DD' (required), maxRows?: 3, parallel?: 3, rows?: ['Y-371'], retry?: ['Y-417'], dryRun?: false }
+// args: { today: 'YYYY-MM-DD' (required), maxRows?: 8, parallel?: 3, rows?: ['Y-371'], retry?: ['Y-417'], dryRun?: false }
 const A = args || {}
 if (!A.today) throw new Error('pass args.today as YYYY-MM-DD')
 const TODAY = A.today
-const MAX_ROWS = A.maxRows ?? 3
+// Y-853 (owner, 2026-12-01): a run goes on while rows merge, so it takes a chain, not three rows.
+const MAX_ROWS = A.maxRows ?? 8
 const PARALLEL = A.parallel ?? 3
 const DRY = !!A.dryRun
 const RETRY = A.retry || []
+// Y-854: rows the owner names skip the owner-ask hold; a hold exists to stop the loop choosing polish.
+const only = A.rows || null
 const REPO = '/home/biswa/Github/homelab/yantra'
 const WT_ROOT = `${REPO}/.claude/worktrees`
 const REPORT = `${REPO}/.claude/build-loop/${TODAY}.md`
@@ -32,8 +35,10 @@ const BUILDER = {
   web: { model: 'sonnet', effort: 'medium' },
   docs: { model: 'sonnet', effort: 'low' },
 }
-// Owner, 2026-11-12: Fable takes the difficult and the security-sensitive work, at the effort it needs.
+// Owner, 2026-12-01 (Y-860): Fable is an advisor only, used when needed: it gives a security row its first review.
+// Opus at high effort plans, builds and fixes the hard and the security rows.
 const FABLE = { model: 'fable', effort: 'high' }
+const HARD = { model: 'opus', effort: 'high' }
 const risky = (row) => row.risk === 'security' || row.risk === 'hard'
 
 const branchOf = (row) => `${row.id.toLowerCase()}-auto`
@@ -48,12 +53,13 @@ const GATE_SH = `${REPO}/.claude/workflows/gate.sh`
 const GATE = (row) => `Push the branch and open its PR first: ${PUSH_PR(row)} Then run the Then commands below and wait for CI, both in one background shell as the next lines say. \`bash ${MERGE_GUARD} <pr number>\` waits until every check on the pushed commit completes, and exits 0 only when all are green and the required checks are present.`
 
 const RULES = (wt) => `
-Rules for this run (CLAUDE.md §B7, the build loop):
+Rules for this run (docs/build-loop.md, the build loop):
 - Work only inside the worktree ${wt}. Never touch ${REPO} itself.
 - Do not edit tracker.md, docs/session-log.md, or any llms.txt or README.md. Every row edits them, so each one made the next merge conflict. The record stage updates them for the whole wave in one PR (Y-836).
 - Run every local cargo, npm, npx, just or podman command through \`~/.claude/bin/heavy\` (for example \`~/.claude/bin/heavy cargo nextest run -p yantrad foo\`). It is a machine-wide lock that other projects' agents on this laptop share, so two heavy commands never run at once and the laptop does not run out of memory. It waits for the lock by itself; do not kill a waiting command.
 - Do not create or change anything under docs/adr/, and do not add or change an invariant in a crate tracker. If the row needs either, stop and say so.
 - Commit messages are "Y-NNN: <what changed>" and carry no AI attribution of any kind.
+- Read only what the task needs (Y-860): every tool call re-reads your whole context. Find a tracker row with grep, never read tracker.md, docs/session-log.md or a file over 800 lines whole, and read a large file by line range after a grep.
 - Never run the podman suite, \`just check\`, or Playwright in any form (\`just web-e2e\`, \`npm run e2e\`, \`npx playwright test\`). CI runs them on the PR. Rows run in parallel, and parallel local suites run the box out of memory. The one exception: when your gate includes \`just web-e2e\`, a fix agent may run \`~/.claude/bin/heavy just web-e2e --update-snapshots=changed <spec>...\` to regenerate a baseline that its change was meant to alter, and commits the new images. Name only the spec files whose screenshots the change alters. Never run it without a spec argument, and never run the whole suite: CI runs the whole suite. Never regenerate a baseline on the host: its fonts differ. You may run \`just fmt-check\`, \`just lint\`, \`cargo nextest run -p <crate>\` without YANTRA_REQUIRE_PODMAN, and the web lint and unit tests.
 - Web code: load the skills vercel-react-best-practices, tanstack-router-best-practices, tanstack-query-best-practices, playwright-best-practices, accessibility, mobile-native, m3-expressive and emil-design-eng before you write any. A screen is designed, not dumped: build it from the web/src/m3 kit with M3 Expressive type, shape, colour and spacing; show what needs the owner first and hide what passed; never show raw probe output or a monospace wall where a designed row fits. Every screen you touch must feel native on a phone: check it at 390 px with touch, safe areas and no hover-only control. Errors are typed and every error path is tested.`
 
@@ -84,9 +90,10 @@ const TRIAGE_SCHEMA = {
           priority: { type: 'integer', minimum: 0, maximum: 5 },
           reason: { type: 'string' },
           size: { type: 'string', enum: ['small', 'large'], description: 'small: copy, a doc, or a change of one or two files with a plain done condition. Else large.' },
+          after: { type: 'array', items: { type: 'string' }, description: 'the Depends rows that are still todo and are themselves in rows; empty when every dependency is done or in review' },
           risk: { type: 'string', enum: ['normal', 'hard', 'security'], description: 'security: touches auth, sessions, passkeys, write routes, agent permissions, the updater, install or join, secrets, or builds a shell, ssh or tmux command from input. hard: a design or a bug a plain build is likely to get wrong. Else normal.' },
         },
-        required: ['id', 'title', 'kind', 'paths', 'priority', 'reason', 'size', 'risk'],
+        required: ['id', 'title', 'kind', 'paths', 'priority', 'reason', 'size', 'risk', 'after'],
       },
     },
     skipped: {
@@ -180,14 +187,14 @@ const LOOK_SCHEMA = {
   required: ['looked', 'skipped', 'ask', 'box', 'findings', 'rows', 'pr'],
 }
 
-// Y-835: CLAUDE.md §B7, "It looks at the real box first". The rows it adds are on origin/main before triage reads it.
+// Y-835: docs/build-loop.md, "It looks at the real box first". The rows it adds are on origin/main before triage reads it.
 const LOOK = `${REPO}/.claude/workflows/look.sh`
 const LOOK_DIR = `${REPO}/.claude/build-loop/look/${TODAY}`
 const LOOK_LOG = `${LOOK_DIR}/look.log`
 const LOOK_SESSION = '~/.config/yantra/walk-session'
 const LOOK_ASK = `Open the box's dashboard, go to Settings, then Devices, and press Make a token under Read-only session. Save the token on this laptop in ${LOOK_SESSION} and run chmod 600 on that file. The build loop reads the box's pages with it before it builds; without it each run skips that look.`
 function lookPrompt() {
-  return `Look at the real box before any row is built (CLAUDE.md §B7, "It looks at the real box first"). You open pages and press nothing: the box is the owner's real one.
+  return `Look at the real box before any row is built (docs/build-loop.md, "It looks at the real box first"). You open pages and press nothing: the box is the owner's real one.
 1. Run \`mkdir -p ${LOOK_DIR} && rm -f ${LOOK_LOG}\`. The look installs the dashboard's packages when the checkout has none, waits for the laptop's lock for heavy commands and then opens each page in two browsers, which can take longer than a Bash call. look.sh takes that lock by itself, and the lock does not nest: never put heavy in front of it. ${DETACH(LOOK_LOG, 'LOOK_EXIT', `bash ${LOOK} ${LOOK_DIR}`)} ${BLOCK(LOOK_LOG, 'LOOK_EXIT')} It reads the owner's read-only session from ${LOOK_SESSION}. Never read, print or copy that file, and never put what it holds in a command, a row, a PR or your answer.
 2. LOOK_EXIT=3 means the laptop holds no usable session. Return looked=false, the log's "look:" line as skipped, and this text as ask: "${LOOK_ASK}" LOOK_EXIT=4 means the box did not answer: return looked=false, the "look:" line as skipped and an empty ask. On any other value but 0, and when the line never comes, return looked=false, the last lines of the log as skipped and an empty ask. In each case findings and rows are empty.
 3. On LOOK_EXIT=0, put the log's "box:" line in box. Read every TXT and PNG file in ${LOOK_DIR} with the Read tool, and read responses.txt and errors.txt there. Check the copy word by word in the TXT files, never only in a picture.
@@ -201,13 +208,13 @@ function triagePrompt(exclude) {
   return `Run git -C ${REPO} fetch origin, then read tracker.md from origin/main with git -C ${REPO} show origin/main:tracker.md. Do not read the file in the checkout: it can be stale or on another branch.
 Rank the open rows in its §3 that an agent can finish alone today.
 
-Eligible: status ⬜ todo, every row in Depends is ✅ done or 🔵 review (a 🔵 review row has merged; only a release has not marked it), and an agent can prove the done condition on this Linux box with cargo, podman and Playwright.
-Not eligible: anything CLAUDE.md §B7 excludes. That covers rows that need the owner, a phone, a Pi, audio hardware, the Mac's keyboard or screen, Figma or Claude Design, a release cut, a new or amended ADR, or an answer to an open question. A check on a Mac over ssh is eligible: \`ssh biswa@bishwajeets-macbook-pro\` reaches the real Mac.
+Eligible: status ⬜ todo, every row in Depends is ✅ done or 🔵 review (a 🔵 review row has merged; only a release has not marked it) or is itself eligible today, and an agent can prove the done condition on this Linux box with cargo, podman and Playwright. A row that depends on an eligible todo row is eligible too: list those dependencies in after, and the run starts it when they merge (Y-853). A chain of such rows is eligible to its end.
+Not eligible: anything docs/build-loop.md excludes. That covers rows that need the owner, a phone, a Pi, audio hardware, the Mac's keyboard or screen, Figma or Claude Design, a release cut, a new or amended ADR, or an answer to an open question. A check on a Mac over ssh is eligible: \`ssh biswa@bishwajeets-macbook-pro\` reaches the real Mac.
 Also skip: ${exclude.length ? exclude.join(', ') : 'nothing else'}.
 Also skip a row that an earlier report in ${REPO}/.claude/build-loop/ parked, unless its reason no longer holds on origin/main.${RETRY.length ? `\nThe owner asked to retry these parked rows, so they are eligible if nothing else rules them out: ${RETRY.join(', ')}. An open PR does not rule a retried row out: it continues on that PR's branch.` : ''}
 
-Priority, from CLAUDE.md §B7: 0 = a defect the owner or the box look found on the real box (the row quotes the owner, the walk or the box look), 1 = a row that milestone M18 (the daily driver) lists, 2 = closes or unblocks another open milestone, 3 = another defect or a red suite, 4 = a feature whose dependencies are done, 5 = debt. Ties go to the lower Y-number.
-Put each priority 0 or 1 row that is blocked only on the owner in owner_asks, with the exact step the owner takes and why. If owner_asks is not empty, return no row of priority 3 or higher in rows: move them to skipped with the reason "waits behind an owner ask".
+Priority, from docs/build-loop.md: 0 = a defect the owner or the box look found on the real box (the row quotes the owner, the walk or the box look), 1 = a row that milestone M18 (the daily driver) lists, 2 = closes or unblocks another open milestone, 3 = another defect or a red suite, 4 = a feature whose dependencies are done, 5 = debt. Ties go to the lower Y-number.
+Put each priority 0 or 1 row that is blocked only on the owner in owner_asks, with the exact step the owner takes and why. If owner_asks is not empty, return no row of priority 3 or higher in rows: move them to skipped with the reason "waits behind an owner ask".${only ? ` The owner named these rows for this run, so that rule does not hold for them: ${only.join(', ')}.` : ''}
 For each eligible row give its size, its kind (rust-transport for ssh, tmux or socket code; rust; web; docs), its risk (security, hard or normal, as the schema says) and the files it will edit: read the code to find them, because a folder such as web/src blocks every other row in it. Put every row you rejected in skipped with one line of reason.`
 }
 
@@ -226,8 +233,9 @@ const CLEANUP = `Afterwards remove only the test containers: those with label ya
 // Y-704: a subagent's turn ends before a Monitor fires, so 18 wait agents on 2026-11-10 returned at once and waited for nothing.
 // On 2026-11-11 Y-687's gate shell died with the agent that started it; four wait agents then waited 2.5 h on a log that could never end.
 const DETACH = (log, line, cmd) => `Write this one line to ${log}.sh: \`( ${cmd} ) > ${log} 2>&1; echo "${line}=$?" >> ${log}\`. Then start it so it outlives your turn: \`setsid nohup bash ${log}.sh </dev/null >/dev/null 2>&1 & echo $! > ${log}.pid\`.`
-const BLOCK = (log, line) => `Wait with a blocking Bash call, not Monitor: \`p=$(cat ${log}.pid); timeout 570 bash -c "until grep -q '^${line}=' ${log}; do kill -0 $p 2>/dev/null || grep -q '^${line}=' ${log} || echo '${line}=1 (the background job died)' >> ${log}; sleep 20; done"\` with the Bash timeout set to 600000. Exit 124 means the line is not there yet: run the same call again, up to 5 times.`
-const WAIT = (gateLog) => `${BLOCK(gateLog, 'GATE_EXIT')} Judge pass from GATE_EXIT and the failing tests, never from a partial tail. Return finished=false only after 5 calls end in 124: the run then sends another agent to wait.`
+// Y-859: a subagent's cache lives 5 minutes, so a wait call ends at 4.5; a 9.5-minute wait rewrote the whole context after each one.
+const BLOCK = (log, line) => `Wait with a blocking Bash call, not Monitor: \`p=$(cat ${log}.pid); timeout 270 bash -c "until grep -q '^${line}=' ${log}; do kill -0 $p 2>/dev/null || grep -q '^${line}=' ${log} || echo '${line}=1 (the background job died)' >> ${log}; sleep 20; done"\` with the Bash timeout set to 300000. Exit 124 means the line is not there yet: run the same call again, up to 10 times.`
+const WAIT = (gateLog) => `${BLOCK(gateLog, 'GATE_EXIT')} Judge pass from GATE_EXIT and the failing tests, never from a partial tail. Return finished=false only after 10 calls end in 124: the run then sends another agent to wait.`
 const GATE_HOW = (wt, gateLog) => `CI can take longer than a 10-minute Bash call. Run \`mkdir -p ${GATE_LOGS} && rm -f ${gateLog}\`, then run the Then commands and the merge guard in the background. ${DETACH(gateLog, 'GATE_EXIT', `bash ${GATE_SH} run ${wt} '<the Then commands, joined by &&>' && bash ${MERGE_GUARD} <pr number>`)} Leave out the gate.sh part when Then says nothing more. gate.sh sends the commands to an idle machine on the tailnet, or runs them here when none is idle, and its first line names the machine. ${WAIT(gateLog)}`
 
 // A counter, not the clock, names the log: a prompt that changes on every run defeats the resume cache.
@@ -284,7 +292,7 @@ ${FLAKY}`,
 }
 
 async function fix(row, wt, what, escalate = false) {
-  const b = escalate || risky(row) ? FABLE : BUILDER[row.kind]
+  const b = escalate || risky(row) ? HARD : BUILDER[row.kind]
   return agent(
     `Fix ${row.id} in ${wt}. ${what}
 When CI failed, find the run with \`gh pr checks ${branchOf(row)}\` and read its failed job log with \`gh run view <run-id> --log-failed\`. Find the cause before you change code. Commit the fix and do not push: the next gate pushes it and CI tests it. Run only the fast local checks. ${CLEANUP}${RULES(wt)}`,
@@ -382,13 +390,13 @@ async function runRow(row, built = () => {}) {
 - Else run git worktree add -b ${branch} ${wt} origin/main.
 If ${branch} has commits ahead of origin/main, read them (git log -p origin/main..HEAD) and plan from where they stop.
 Then plan ${row.id} ("${row.title}") in ${wt}. Read the row in tracker.md, the CLAUDE.md, tracker.md and llms.txt of each crate it touches, and the code.${retried}
-Write a short plan and the checks that prove the row's done condition. Set park=true if the row needs something CLAUDE.md §B7 excludes.${RULES(wt)}`,
-    { label: `plan:${row.id}`, phase: 'Build', schema: PLAN_SCHEMA, ...(risky(row) ? FABLE : { model: 'opus', effort: row.kind === 'rust-transport' ? 'high' : 'medium' }) },
+Write a short plan and the checks that prove the row's done condition. Set park=true if the row needs something docs/build-loop.md excludes.${RULES(wt)}`,
+    { label: `plan:${row.id}`, phase: 'Build', schema: PLAN_SCHEMA, ...(risky(row) ? HARD : { model: 'opus', effort: row.kind === 'rust-transport' ? 'high' : 'medium' }) },
   )
   if (!plan) return park('the planner died')
   if (plan.park) return park(plan.parkReason || 'the planner parked it')
 
-  const b = risky(row) ? FABLE : BUILDER[row.kind]
+  const b = risky(row) ? HARD : BUILDER[row.kind]
   await agent(
     `Build ${row.id} ("${row.title}") in ${wt} to this plan:\n${plan.plan}\n
 Write the tests that prove the done condition first, then the code. Run the fast checks yourself. Before you commit, load the simplify skill and apply it to git diff origin/main...HEAD, so the reviewer reads the final code. Commit.${RULES(wt)}`,
@@ -422,7 +430,7 @@ ${REVIEW_RULE}`,
       `Re-check the change for ${row.id} in ${wt}. You did not write it. An earlier review blocked it on:\n${issues}\n
 Read the fix (git diff ${base}..HEAD) and the code each point names. For each point, decide if the fix resolves it. Also report any new defect the fix brings in. Do not review the rest of the change again.${shown(w)}
 ${REVIEW_RULE}`,
-      { label: `review:${row.id}:${fixes + 1}`, phase: 'Review', schema: REVIEW_SCHEMA, ...(row.risk === 'security' ? FABLE : { model: 'opus', effort: 'medium' }) },
+      { label: `review:${row.id}:${fixes + 1}`, phase: 'Review', schema: REVIEW_SCHEMA, model: 'opus', effort: 'medium' },
     )
   }
   if (!r) return park('the reviewer died')
@@ -459,7 +467,6 @@ ${REVIEW_RULE}`,
 const attempted = new Set()
 const results = []
 const skipped = new Map()
-const only = A.rows || null
 
 phase('Look')
 const NO_LOOK = (skipped) => ({ looked: false, skipped, ask: '', box: '', findings: [], rows: [], pr: '' })
@@ -480,7 +487,16 @@ const running = new Map()
 const building = new Set()
 for (;;) {
   while (building.size < PARALLEL && results.length + running.size < MAX_ROWS) {
-    const r = pool.find((x) => !attempted.has(x.id) && ![...running.values()].some((y) => clash(x, y.row)))
+    // Y-853: a row waits in the pool until every row in its after has merged in this run.
+    for (const x of pool) {
+      const dead = (x.after || []).find((d) => results.some((o) => o.id === d && o.status !== 'merged') || !pool.some((y) => y.id === d))
+      if (!attempted.has(x.id) && dead) {
+        attempted.add(x.id)
+        skipped.set(x.id, `Depends on ${dead}, which did not merge in this run.`)
+      }
+    }
+    const ready = (x) => (x.after || []).every((d) => results.some((o) => o.id === d && o.status === 'merged'))
+    const r = pool.find((x) => !attempted.has(x.id) && ready(x) && ![...running.values()].some((y) => clash(x, y.row)))
     if (!r) break
     attempted.add(r.id)
     log(`Start: ${r.id} (p${r.priority}, ${r.kind})`)
@@ -511,7 +527,8 @@ if (merged.length && !DRY) {
 1. In tracker.md set each row to 🔵 review and add "**Merged ${TODAY}** by the build loop (#<pr>)." with one line on what shipped. Update the row; never add a second one. Then check: grep -oE '^\\| Y-[0-9]+ \\|' tracker.md | sort | uniq -d prints nothing.
 2. Append one entry per row to docs/session-log.md for ${TODAY}, in the style of the entries above it.
 3. Read each PR's diff (gh pr diff <pr>). Where it changed what a crate's llms.txt or README.md, the root llms.txt or README.md says, update that sentence (CLAUDE.md §B5). Change nothing else.
-4. Commit "build loop: record the wave of ${TODAY}", no AI attribution. Push, open a PR with that title, and run bash ${REPO}/.claude/workflows/merge-when-green.sh <pr> "build loop: record the wave of ${TODAY} (#<pr>)". Then run git worktree remove from ${REPO}.${RULES(`${WT_ROOT}/build-loop-record-${TODAY}`).replace(/- Do not edit tracker.md[^\n]*\n/, '')}`,
+4. Move every ✅ done, ✅ closed or ⚫ dropped row from tracker.md §3 to the archive file of its milestone in docs/archive/ (m14-m18.md for M14 to M18, m19.md for M19 or later and rows with no milestone), verbatim, and update that file's header with the date, Y-862 and the row count. Then run the uniq -d check from step 1 and grep that no moved id stays in tracker.md.
+5. Commit "build loop: record the wave of ${TODAY}", no AI attribution. Push, open a PR with that title, and run bash ${REPO}/.claude/workflows/merge-when-green.sh <pr> "build loop: record the wave of ${TODAY} (#<pr>)". Then run git worktree remove from ${REPO}.${RULES(`${WT_ROOT}/build-loop-record-${TODAY}`).replace(/- Do not edit tracker.md[^\n]*\n/, '')}`,
     { label: 'record', phase: 'Record', model: 'sonnet', effort: 'medium' },
   )
 }

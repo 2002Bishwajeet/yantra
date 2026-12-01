@@ -70,7 +70,7 @@ The CLI and the daemon are **two callers of one library**, not a stack —
 [ADR-0012](adr/0012-the-cli-and-the-daemon-are-two-callers-of-one-library.md). `yantra` keeps working
 on a machine where `yantrad` was never started. **Nine verbs are the exceptions.** `yantra mcp`
 (Y-435) is the main agent's MCP server, and it calls `yantrad`'s `/api/tasks` to delegate work to
-another harness in its own git worktree
+another harness, or to Claude in a Chat thread (Y-849), in its own git worktree
 ([ADR-0033](adr/0033-other-harnesses-speak-acp-and-claude-delegates.md)). It also forwards
 the four room tools, `room_send`, `room_read`, `room_info` and `room_status`, to `/api/mcp`,
 where agents on two machines talk in a room and show their presence
@@ -313,9 +313,32 @@ knob on a box on the desk.
 
 ---
 
+## What the daemon writes
+
+The root `CLAUDE.md` §B1 says the daemon persists no fleet state and links here for the list. This list moved from §B1 on 2026-12-01 (Y-861). Each new file or store needs a dated line here and an ADR.
+
+**The daemon persists nothing about the fleet except its Chat threads.** The `rusqlite` row in
+the stack table of [ADR-0004](adr/0004-rust-for-the-daemon.md) was not built for Y-044; see its 2026-08-02 amendment. It writes exactly one file, and that file is
+configuration rather than state —
+[ADR-0021](adr/0021-the-relay-is-written-to-an-environment-file.md) and the 2026-08-22 amendment
+beside the first. **Since 2026-10-19 it also writes the owner's dashboard layout**, a preference
+with no fleet state and no secret ([ADR-0036](adr/0036-the-dashboard-layout-syncs-through-the-daemon.md)). **Since 2026-10-20 it also writes each room's definition**
+to `~/.config/yantra/rooms/<name>.toml`, with no message, no fleet state and no secret
+([ADR-0039](adr/0039-a-room-is-a-shared-project.md)). **Since 2026-11-09 it also writes
+`~/.config/yantra/passkeys.toml`**, with passkey public keys, session token hashes and delegation rows only, no fleet
+state and no secret value ([ADR-0044](adr/0044-a-write-needs-the-owners-passkey.md)). The appliance may keep a conversation history that the daemon never touches —
+[ADR-0032](adr/0032-the-appliance-keeps-the-conversation-history-encrypted.md).
+**Since 2026-11-09 the daemon also keeps one store**, `~/.local/state/yantra/threads.sqlite`: one row per Chat
+thread with its session id, title, machine, status and GitHub repository, one row per clone that
+Yantra completed, and no message text and no secret
+([ADR-0045](adr/0045-the-hub-keeps-a-thread-store.md)).
+**Since 2026-11-20 it also writes the Web Push signing key** to `/etc/yantra/daemon.env`, beside the
+relay and the grant, and keeps each device's push subscription in the thread store, with no fleet
+state ([ADR-0047](adr/0047-the-dashboard-gets-web-push.md)).
+
 ## Read next
 
-- [`README.md`](../README.md) — install and usage
+- [`README.md`](../README.md) — what it is and how to start; [`usage.md`](usage.md) holds the commands
 - [`tracker.md`](../tracker.md) — what is decided, open, and at risk, right now
 - [`crates/*/tracker.md`](../crates/) — **the invariants**, filed with the crate each one binds. The
   highest-value thing in the repo: most of them were earned by a bug that presented as something

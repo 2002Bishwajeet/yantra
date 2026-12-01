@@ -48,10 +48,12 @@ Someone will put these in a shell script, so they are behaviour, not cosmetics.
 | `update` on a box with no `/usr/local/bin/yantra-update` | 1 | `just appliance-install` leaves none, and the error names `install.sh` |
 | `tokens` on a session that has spent nothing | **0** | it reports a measurement rather than a state, and zero is one — the transcript was read |
 | `edit --machine` when that machine cannot be reached | 1 | it cannot be *known* that no session is being stranded, and a check that cannot know must refuse rather than allow (R-23) |
+| `new` or `edit` with a `~/…` repo, when that machine cannot be asked | 1 | only that machine knows its home, and `status` and `logs` match the absolute path. The reason is on stderr. An absolute repo asks no machine |
 | `github status`, unless GitHub accepts the grant | 1 | `doctor`'s rule on the `github` check about this host, so an installer can loop on it. No grant in this shell is 1 and names `YANTRA_GITHUB_TOKEN` |
 | `github logout` when no grant line is there | **0** | absence is the state asked for — `down`'s rule |
 | `github client-id --clear` when no client id line is there | **0** | absence is the state asked for — `down`'s rule |
 | `ssh-identity --machine m --user u` when ssh logs in to `m` as someone else | 1 | a block already in the config, or an owner's `Host *` above the new one, wins, so the verb did not do what it says. It names the account that wins, and it rewrites nothing (ADR-0009, ADR-0029) |
+| `join-script` on an account with no key | **0** | the read worked, which is `update --check`'s rule. The script prints with no key and stops when it runs, and stderr names `yantra ssh-identity`. It writes nothing (Y-852) |
 | `ls repos` with nothing matching `--search` | **0** | a reading: the count under the table says `0 of N`, which is a filter that kept nothing and not an empty account |
 | `room rm` on a room already gone | **0** | absence is the state asked for — `rm`'s rule. `DELETE /api/rooms/{room}` answers `{"removed": false}` for it |
 | `room new`, `ls`, `show`, `edit` or `rm` when yantrad refuses or cannot be reached | 1 | the daemon's words go to stderr. A bad room name is 1 before the daemon is asked, as `room resume` has it |
@@ -101,7 +103,9 @@ a supervising parent would have to forward `SIGWINCH`, relay signals and reap a 
   and the URL, then the login and the path, and never the token — `Token`'s `Debug` is `<token>` so
   a `{:?}` cannot leak it either. `ls attention`, `ls repos` and `github status` read the grant from
   `YANTRA_GITHUB_TOKEN` and nowhere else, because a terminal cannot read the daemon's `0600` file
-  back, and each refusal names that variable and the verb that writes the file.
+  back, and each refusal names that variable and the verb that writes the file. `chat new --issue`
+  alone asks `gh auth token` when the variable is unset, and says so on stderr. When neither gives a
+  token, it names both fixes: set the variable, or run `gh auth login` (Y-850).
 - **`github client-id` writes a third line to that file, and it is safe to print** (Y-393): a
   client id is not a secret (ADR-0023), unlike the two `relay` and `github login` write. It says
   the change takes effect at yantrad's next restart, the same note `relay` prints, because

@@ -939,12 +939,26 @@ async fn post(path: &str) -> Result<Value> {
 
 /// A request with no body, answered as JSON.
 async fn call(method: &str, path: &str) -> Result<Value> {
+    let (status, body) = send(method, path, None).await?;
+    if status != 200 {
+        bail!("{path} was refused: {status} {body}");
+    }
+    Ok(serde_json::from_str(&body)?)
+}
+
+/// A request with a JSON body or none, answered as its status and its body.
+async fn send(method: &str, path: &str, body: Option<&Value>) -> Result<(u16, String)> {
+    let (kind, body) = match body {
+        Some(body) => ("Content-Type: application/json\r\n", body.to_string()),
+        None => ("", String::new()),
+    };
     let mut stream = UnixStream::connect(daemon_socket()).await?;
     stream
         .write_all(
             format!(
-                "{method} {path} HTTP/1.1\r\nHost: yantra\r\nContent-Length: 0\r\n\
-                 Connection: close\r\n\r\n"
+                "{method} {path} HTTP/1.1\r\nHost: yantra\r\n{kind}Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
             )
             .as_bytes(),
         )
@@ -954,10 +968,12 @@ async fn call(method: &str, path: &str) -> Result<Value> {
     let (head, body) = answer
         .split_once("\r\n\r\n")
         .context("an answer with a body")?;
-    if !head.starts_with("HTTP/1.1 200") {
-        bail!("{path} was refused: {answer}");
-    }
-    Ok(serde_json::from_str(body)?)
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .with_context(|| format!("a status line: {head}"))?;
+    Ok((status, body.to_owned()))
 }
 
 /// Y-498: the thread's terminal is a tmux session, so the shell and what it
@@ -1440,5 +1456,111 @@ async fn a_home_thread_resumes_after_its_keeper_ends() -> Result<()> {
         .with_context(|| format!("thread {thread} is listed: {listed}"))?;
     assert_eq!(row["title"], Agent::StandIn.prompt());
     assert!(row["workspace"].is_null(), "{row}");
+    Ok(())
+}
+
+/// Y-849's done test: `start_task` with the Claude harness is a Chat thread.
+/// The daemon starts the turn in the workspace on the repository, and answers
+/// no permission request. The task routes say `running` until the owner
+/// answers on the thread's Chat socket, and then give the turn's last message
+/// and the worktree's summary. Removing the task removes the thread.
+#[tokio::test]
+async fn a_claude_task_is_a_chat_thread_whose_request_the_owner_answers() -> Result<()> {
+    let Some(machine) = Machine::start(Agent::StandIn)? else {
+        return Ok(());
+    };
+    let host = Host::new(&machine.fixture)?;
+    let _daemon = host.daemon("a").await?;
+    // `~/repo` and the workspace's `/home/yantra/repo` are one repository.
+    let asked = json!({"machine": "fixture", "harness": "claude", "repo": "~/repo",
+                       "prompt": Agent::StandIn.prompt()});
+    let (status, said) = send("POST", "/api/tasks", Some(&asked)).await?;
+    assert_eq!(status, 201, "{said}: {}", host.log("a"));
+    let started: Value = serde_json::from_str(&said)?;
+    let id = started["id"].as_str().context("an id")?.to_owned();
+    let worktree = format!("/home/{USER}/.yantra/worktrees/chat/{WORKSPACE}/{id}");
+    assert_eq!(
+        started,
+        json!({"id": id, "machine": "fixture", "harness": "claude", "repo": REPO,
+               "worktree": worktree, "branch": format!("yantra/chat/{WORKSPACE}/{id}"),
+               "workspace": WORKSPACE})
+    );
+    let task = format!("/api/tasks/{id}");
+
+    // What the dashboard polls shows the thread at work.
+    let states = call("GET", &format!("/api/workspaces/{WORKSPACE}/threads")).await?;
+    assert_eq!(states[0]["id"], id.as_str(), "{states}");
+    assert_eq!(states[0]["state"], "working", "{states}");
+
+    let (held, freed) = Agent::StandIn.request();
+    machine
+        .until(PATIENCE, "the permission request", |machine| {
+            machine.holds(&id, "out", held)
+        })
+        .await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !machine.holds(&id, "in", freed)?,
+        "the daemon answered the request: {}",
+        host.log("a")
+    );
+    assert!(
+        machine
+            .sh("cat ~/claude.argv")?
+            .contains("--permission-mode default"),
+        "the turn is supervised"
+    );
+    let waited = call("GET", &format!("{task}/wait?timeoutMs=1")).await?;
+    assert_eq!(waited["state"], "running", "{waited}");
+    assert_eq!(waited["waitTimedOut"], true, "{waited}");
+    assert_eq!(call("GET", &task).await?["state"], "running");
+
+    // The owner answers in Chat.
+    let mut socket = Socket::open(&chat(Some(&id), None)).await?;
+    let drawn = socket
+        .through(PATIENCE, |frame| frame["type"] == "request.opened")
+        .await?;
+    let request = drawn[drawn.len() - 1]["payload"]["requestId"].clone();
+    socket
+        .send(json!({"type": "answer", "requestId": request, "decision": "accept"}))
+        .await?;
+    let waited = tokio::time::timeout(
+        PATIENCE,
+        call("GET", &format!("{task}/wait?timeoutMs=60000")),
+    )
+    .await
+    .context("the wait answers when the turn ends")??;
+    assert_eq!(waited["state"], "completed", "{waited}");
+    assert_eq!(waited["waitTimedOut"], false, "{waited}");
+    assert_eq!(waited["lastMessage"], "done", "{waited}");
+    assert!(
+        waited["summary"]["changed"]
+            .as_array()
+            .is_some_and(|changed| changed.iter().any(|path| path == "made.txt")),
+        "{waited}"
+    );
+    let listed = call("GET", "/api/tasks").await?;
+    assert_eq!(listed[0]["harness"], "claude", "{listed}");
+    assert_eq!(listed[0]["state"], "completed", "{listed}");
+    let store = host.root.join("home/.local/state/yantra/threads.sqlite");
+    assert_eq!(
+        stored_session(&store, WORKSPACE, &id)?,
+        Some(recorded_session()?),
+        "the thread has a row"
+    );
+    drop(socket);
+
+    let (status, said) = send("DELETE", &task, None).await?;
+    assert_eq!((status, said.as_str()), (200, r#"{"removed":true}"#));
+    assert_eq!(send("GET", &task, None).await?.0, 404);
+    assert_eq!(
+        machine.sh(&format!(
+            "test -e {worktree} && echo there; git -C {REPO} branch --list 'yantra/chat/*'"
+        ))?,
+        "",
+        "no worktree and no branch"
+    );
+    assert!(!machine.session_exists(&id), "no keeper session");
+    assert_eq!(stored_session(&store, WORKSPACE, &id)?, None, "no row");
     Ok(())
 }

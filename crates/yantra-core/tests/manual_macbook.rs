@@ -35,7 +35,7 @@ use yantra_core::ssh::{self, Exec as _, Machine, Os, Ssh};
 use yantra_core::status::{self, Verdict};
 use yantra_core::terminfo::{self, Chosen};
 use yantra_core::tmux::Tmux;
-use yantra_core::{doctor, down, up, workspace};
+use yantra_core::{doctor, down, probe, up, workspace};
 
 /// Long enough to be nobody's real workspace, and legal under `validate_name`.
 const E2E: &str = "yantra-manual-e2e";
@@ -228,6 +228,32 @@ async fn the_hotword_listing_runs_on_real_macos() -> anyhow::Result<()> {
             "{word} is not in {words:?}"
         );
     }
+    Ok(())
+}
+
+/// Y-851 where `$HOME` is not `/home/…`: the Mac completes a `~/…` for
+/// `probe`, and gives the absolute form `new --repo` writes. Read-only.
+#[tokio::test]
+#[ignore = "needs the real MacBook; set YANTRA_MAC=user@host"]
+async fn a_path_under_home_is_completed_on_real_macos() -> anyhow::Result<()> {
+    let dest = std::env::var("YANTRA_MAC")?;
+    let ssh = Ssh::new(Machine {
+        host: dest,
+        user: None,
+        port: None,
+        identity: Some(PathBuf::from(std::env::var("HOME")?).join(".ssh/id_yantra")),
+        state_dir: PathBuf::from("/tmp/y851"),
+    })?;
+
+    let found = probe::probe_on(&ssh, "mac", "~/Library").await?;
+    assert!(found.exists, "{found:?}");
+
+    let absolute = probe::expand_on(&ssh, "~/Library").await?;
+    println!("~/Library is {absolute}");
+    assert!(
+        absolute.starts_with("/Users/") && absolute.ends_with("/Library"),
+        "{absolute}"
+    );
     Ok(())
 }
 

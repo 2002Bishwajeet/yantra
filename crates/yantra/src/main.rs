@@ -76,7 +76,8 @@ enum Command {
         /// ssh destination to run it on, as `~/.ssh/config` spells it
         #[arg(long)]
         machine: String,
-        /// Path to the repository **on that machine**, not on this one
+        /// Path to the repository **on that machine**, not on this one. That
+        /// machine completes a `~/…`
         #[arg(long)]
         repo: PathBuf,
         /// Command to run when the session opens, instead of an agent
@@ -92,7 +93,8 @@ enum Command {
         /// ssh destination to run it on, as `~/.ssh/config` spells it
         #[arg(long)]
         machine: Option<String>,
-        /// Path to the repository **on that machine**, not on this one
+        /// Path to the repository **on that machine**, not on this one. That
+        /// machine completes a `~/…`
         #[arg(long)]
         repo: Option<PathBuf>,
         /// Command to run when the session opens, instead of an agent
@@ -144,7 +146,7 @@ enum Command {
     Probe {
         /// Machine, as `~/.ssh/config` spells it
         machine: String,
-        /// Absolute path **on that machine**, not on this one
+        /// Path **on that machine**, not on this one: absolute, or `~/…`
         path: String,
     },
     /// Clone a repository onto a machine, inside a tmux session there
@@ -288,6 +290,9 @@ enum Command {
         user: Option<String>,
     },
     /// Print the join command's script, which a new machine pipes into `sh`
+    ///
+    /// It writes nothing. An account with no key gets a script with no key,
+    /// and is told to run `yantra ssh-identity`, which makes the key
     JoinScript,
     /// Say which build this is
     About,
@@ -642,7 +647,7 @@ enum LsTarget {
     Dirs {
         /// Machine, as `~/.ssh/config` spells it
         machine: String,
-        /// Absolute path **on that machine**. Its `$HOME` if omitted
+        /// Path **on that machine**: absolute, or `~/…`. Its `$HOME` if omitted
         path: Option<String>,
         /// Make one directory of this name under the path first
         #[arg(long)]
@@ -679,7 +684,7 @@ async fn main() -> ExitCode {
             machine,
             repo,
             startup,
-        }) => new(&workspace, &machine, &repo, startup.as_deref()),
+        }) => new(&workspace, &machine, &repo, startup.as_deref()).await,
         Some(Command::Edit {
             workspace,
             machine,
@@ -689,7 +694,7 @@ async fn main() -> ExitCode {
         }) => {
             edit(
                 &workspace,
-                &workspace::Changes {
+                workspace::Changes {
                     machine,
                     repo,
                     startup: startup.map(Some).or(no_startup.then_some(None)),
@@ -1636,12 +1641,29 @@ async fn show_status(name: &str) -> ExitCode {
     }
 }
 
-/// Not `async`: writing one small file is the whole of it, and there is no
-/// machine to ask. `up` is what discovers whether `machine` and `repo` were
-/// right, on the far side and before a session exists (Y-081) — checking here
-/// would check this machine's filesystem for a path on another one.
-fn new(name: &str, machine: &str, repo: &Path, startup: Option<&str>) -> ExitCode {
-    match yantra_core::workspace::create(name, machine, repo, startup) {
+/// `status` and `logs` match a workspace's repo against the absolute path an
+/// agent reports, so the machine completes a `~/…` before it is written. Any
+/// other repo asks no machine.
+async fn repo_on(machine: &str, repo: &Path) -> Result<PathBuf, probe::Error> {
+    match repo.to_str() {
+        Some(text) => probe::expand(machine, text).await.map(PathBuf::from),
+        None => Ok(repo.to_owned()),
+    }
+}
+
+/// The machine is asked only for a `~/…` repo ([`repo_on`]). Any other repo is
+/// one small file, written with the fleet asleep: `up` is what discovers
+/// whether `machine` and `repo` were right, on the far side and before a
+/// session exists (Y-081).
+async fn new(name: &str, machine: &str, repo: &Path, startup: Option<&str>) -> ExitCode {
+    let repo = match repo_on(machine, repo).await {
+        Ok(repo) => repo,
+        Err(err) => {
+            report_error(&err);
+            return ExitCode::FAILURE;
+        }
+    };
+    match yantra_core::workspace::create(name, machine, &repo, startup) {
         Ok(workspace) => {
             println!("created {} on {}", workspace.name, workspace.machine);
             println!("  repo:   {}", workspace.repo.display());
@@ -1658,8 +1680,24 @@ fn new(name: &str, machine: &str, repo: &Path, startup: Option<&str>) -> ExitCod
     }
 }
 
-async fn edit(name: &str, changes: &workspace::Changes) -> ExitCode {
-    match yantra_core::edit::edit(name, changes).await {
+async fn edit(name: &str, mut changes: workspace::Changes) -> ExitCode {
+    // The machine the edit names is the one the repo will be on. A workspace
+    // that will not load has none, and `edit::edit` reports that file.
+    if let Some(repo) = &changes.repo
+        && let Some(machine) = changes
+            .machine
+            .clone()
+            .or_else(|| Some(workspace::load(name).ok()?.machine))
+    {
+        match repo_on(&machine, repo).await {
+            Ok(repo) => changes.repo = Some(repo),
+            Err(err) => {
+                report_error(&err);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match yantra_core::edit::edit(name, &changes).await {
         Ok(edited) => {
             let workspace = &edited.workspace;
             if edited.changed {
@@ -1975,11 +2013,15 @@ fn ssh_join(machine: &str, user: &str) -> ExitCode {
     }
 }
 
+/// Said after the script, on stderr, so `> join.sh` still holds only the script.
+const JOIN_SCRIPT_NO_KEY: &str = "\
+yantra: this account has no ~/.ssh/id_yantra, so the script holds no key and stops when it runs.
+        Run `yantra ssh-identity`, then `yantra join-script` again.";
+
 /// `GET /join`'s bytes, made from this account's key and this machine's tailnet
 /// address. Only the script goes to stdout, so `> join.sh` is the script.
 async fn join_script() -> ExitCode {
     use yantra_core::inventory::{Inventory as _, Tailscale};
-    use yantra_core::join;
 
     let addresses = match Tailscale.addresses().await {
         Ok(addresses) => addresses,
@@ -1988,28 +2030,40 @@ async fn join_script() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let prepared = match identity::dir().and_then(|dir| identity::prepare_in(&dir, &[])) {
-        Ok(prepared) => prepared,
-        Err(err) => {
-            report_error(&err);
-            return ExitCode::FAILURE;
-        }
-    };
-    if prepared.generated {
-        eprintln!("key: {}, generated", prepared.key.display());
-    }
-    match join::daemon_address(&addresses)
-        .and_then(|d| join::script(d, &prepared.public_key, None, None))
+    match identity::dir()
+        .map_err(Into::into)
+        .and_then(|dir| join_script_in(&dir, &addresses))
     {
-        Ok(script) => {
+        Ok((script, has_key)) => {
             print!("{script}");
+            if !has_key {
+                eprintln!("{JOIN_SCRIPT_NO_KEY}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
-            report_error(&err);
+            report_error(err.as_ref());
             ExitCode::FAILURE
         }
     }
+}
+
+/// The script for the key in `dir`, and whether a key is there. It reads the
+/// key and writes nothing (Y-852); only `yantra ssh-identity` makes one.
+fn join_script_in(
+    dir: &Path,
+    addresses: &[std::net::IpAddr],
+) -> Result<(String, bool), Box<dyn std::error::Error>> {
+    use yantra_core::join;
+
+    let daemon = join::daemon_address(addresses)?;
+    Ok(match identity::describe_in(dir)? {
+        Some(identity) => (
+            join::script(daemon, &identity.public_key, None, None)?,
+            true,
+        ),
+        None => (join::script_without_key(daemon), false),
+    })
 }
 
 /// D2 §2's ssh row, the *Yantra prepares it, you finish* column, for every
@@ -2263,8 +2317,9 @@ fn render_cloning(cloning: &clone::Cloning, plan: &clone::Plan) -> String {
     } else {
         "already cloning"
     };
+    // Quoted, or this shell completes the `~` with its own home (#930).
     format!(
-        "{verb} {} into {} on {}, in tmux session {}\n  watch it:  ssh -t {} tmux attach -t ={}\n  landed?    yantra probe {} {}\n",
+        "{verb} {} into {} on {}, in tmux session {}\n  watch it:  ssh -t {} tmux attach -t ={}\n  landed?    yantra probe {} '{}'\n",
         plan.url,
         plan.path,
         cloning.machine,
@@ -2782,10 +2837,57 @@ fn grant() -> Option<github::Token> {
     token
 }
 
+/// The grant for `chat new --issue` alone (Y-850): the environment first, and
+/// `gh auth token` only when the variable is unset. The token reads one issue
+/// and stays in this process.
+async fn issue_grant() -> Option<github::Token> {
+    if let Some(token) = github::from_env() {
+        return Some(token);
+    }
+    let token = gh_token("gh").await;
+    if token.is_some() {
+        eprintln!(
+            "yantra: {} is not set; reading the issue with the token from `gh auth token`",
+            github::TOKEN
+        );
+    } else {
+        eprintln!("{}", no_issue_grant());
+    }
+    token
+}
+
+/// What `<gh> auth token` printed. No `gh`, a `gh` that is not logged in, an
+/// empty answer and a `gh` that does not answer are each `None`.
+async fn gh_token(gh: impl AsRef<std::ffi::OsStr>) -> Option<github::Token> {
+    let asked = tokio::process::Command::new(gh)
+        .args(["auth", "token"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    // A locked keyring can leave `gh` waiting for a prompt nobody sees.
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), asked)
+        .await
+        .ok()?
+        .ok()?;
+    let value = String::from_utf8(answer.stdout).ok()?;
+    let value = value.trim();
+    (answer.status.success() && !value.is_empty()).then(|| github::Token::new(value.to_owned()))
+}
+
+fn no_issue_grant() -> String {
+    format!(
+        "yantra: no GitHub grant to read the issue with — {token} is not set, \
+         and `gh auth token` gave no token\n\
+         \x20 fix: set {token} to a grant, or run `gh auth login`",
+        token = github::TOKEN
+    )
+}
+
 /// The draft goes to stdout after a blank line, so `| tail -n +5` or a
 /// script can take it alone.
 async fn chat_new(workspace: &str, issue: &github::IssueRef) -> ExitCode {
-    let Some(token) = grant() else {
+    let Some(token) = issue_grant().await else {
         return ExitCode::FAILURE;
     };
     match thread::start(workspace, issue, &Github::default(), &token).await {
@@ -4177,6 +4279,40 @@ mod tests {
         assert!(Cli::try_parse_from(["yantra", "notify"]).is_err());
     }
 
+    /// Y-851: a `~/…` reaches the library as typed, because only the machine
+    /// knows its own home. `clone --into` has its own test below.
+    #[test]
+    fn a_path_under_home_is_left_for_the_machine_to_complete() {
+        let parsed = |args: &[&str]| Cli::try_parse_from(args).expect("parses").command;
+
+        assert!(matches!(
+            parsed(&["yantra", "probe", "mac", "~/src/r"]),
+            Some(Command::Probe { ref path, .. }) if path == "~/src/r"
+        ));
+        assert!(matches!(
+            parsed(&["yantra", "ls", "dirs", "mac", "~/src"]),
+            Some(Command::Ls {
+                target: LsTarget::Dirs { path: Some(ref path), .. }
+            }) if path == "~/src"
+        ));
+        assert!(matches!(
+            parsed(&["yantra", "new", "w", "--machine", "mac", "--repo", "~/src/r"]),
+            Some(Command::New { ref repo, .. }) if repo == Path::new("~/src/r")
+        ));
+        assert!(matches!(
+            parsed(&["yantra", "edit", "w", "--repo", "~/src/r"]),
+            Some(Command::Edit { repo: Some(ref repo), .. }) if repo == Path::new("~/src/r")
+        ));
+    }
+
+    /// The fleet may be asleep when a workspace is written: only a `~/…` repo
+    /// needs its machine, and this name resolves to none.
+    #[tokio::test]
+    async fn a_repo_that_is_not_under_home_asks_no_machine() {
+        let repo = repo_on("no-such-machine.invalid", Path::new("/srv/x")).await;
+        assert_eq!(repo.expect("unchanged"), Path::new("/srv/x"));
+    }
+
     /// Every field is optional on its own and at least one is mandatory
     /// together, because `yantra edit demo` asks for nothing and a verb that
     /// silently did nothing would read as one that worked.
@@ -4734,7 +4870,7 @@ mod tests {
         );
         assert_eq!(
             hint,
-            "ssh mac -t \"TERM=xterm-256color '/opt/homebrew/bin/tmux' -L yantra -N attach -t '=demo'\""
+            "ssh mac -t \"TERM=xterm-256color '/opt/homebrew/bin/tmux' -L yantra -N -u attach -t '=demo'\""
         );
     }
 
@@ -5374,6 +5510,59 @@ mod tests {
         ));
     }
 
+    fn join_scratch(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("yantra-join-script-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Y-852: the done condition of #931.
+    #[test]
+    fn join_script_with_no_key_prints_the_script_and_writes_nothing() {
+        let dir = join_scratch("no-key");
+        let addresses = [std::net::IpAddr::from([100, 64, 0, 1])];
+
+        let (script, has_key) = join_script_in(&dir, &addresses).expect("a script");
+
+        assert!(!has_key);
+        assert!(script.contains("KEY=''"), "{script}");
+        assert!(script.contains("DAEMON='100.64.0.1:7717'"), "{script}");
+        assert!(!dir.exists(), "the read made {}", dir.display());
+        assert!(JOIN_SCRIPT_NO_KEY.contains("yantra ssh-identity"));
+        assert!(JOIN_SCRIPT_NO_KEY.contains("~/.ssh/id_yantra"));
+    }
+
+    #[test]
+    fn join_script_with_a_key_carries_it_and_leaves_ssh_as_it_is() {
+        fn files(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+            let mut files: Vec<_> = std::fs::read_dir(dir)
+                .expect("the scratch ~/.ssh")
+                .map(|entry| {
+                    let entry = entry.expect("an entry");
+                    let bytes = std::fs::read(entry.path()).expect("a file");
+                    (entry.file_name(), bytes)
+                })
+                .collect();
+            files.sort();
+            files
+        }
+        let dir = join_scratch("key");
+        let prepared = identity::prepare_in(&dir, &[]).expect("ssh-keygen makes a key");
+        let before = files(&dir);
+
+        let (script, has_key) =
+            join_script_in(&dir, &[std::net::IpAddr::from([100, 64, 0, 1])]).expect("a script");
+
+        assert!(has_key);
+        assert!(
+            script.contains(&format!("KEY='{}'", prepared.public_key)),
+            "{script}"
+        );
+        assert_eq!(files(&dir), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The three facts are the build's own, and the line under them names
     /// where the other three live.
     #[test]
@@ -5561,7 +5750,10 @@ mod tests {
         let started = render_cloning(&cloning(Opened::Created(session.clone())), &plan);
         assert!(started.starts_with("cloning https://github.com/o/r.git into ~/src/r on mac"));
         assert!(started.contains("tmux attach -t =clone-r"), "{started}");
-        assert!(started.contains("yantra probe mac ~/src/r"), "{started}");
+        assert!(
+            started.contains("yantra probe mac '~/src/r'\n"),
+            "{started}"
+        );
 
         let again = render_cloning(&cloning(Opened::Attached(session)), &plan);
         assert!(again.starts_with("already cloning"), "{again}");
@@ -6153,6 +6345,46 @@ mod tests {
             render_merged(&merged),
             "merged https://github.com/o/r/pull/21\nbranch yantra/7-0a1b kept: GitHub answered 403 to the branch delete\n"
         );
+    }
+
+    fn stand_in_gh(label: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!("yantra-gh-{label}-{}", std::process::id()));
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("a script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        path
+    }
+
+    #[tokio::test]
+    async fn gh_token_is_what_gh_printed_without_the_newline() {
+        let gh = stand_in_gh("prints", "echo gho_notarealtoken");
+        assert_eq!(
+            gh_token(&gh).await,
+            Some(github::Token::new("gho_notarealtoken".to_owned()))
+        );
+        let _ = std::fs::remove_file(gh);
+    }
+
+    #[tokio::test]
+    async fn gh_token_is_none_when_gh_gives_no_token() {
+        let refused = stand_in_gh("refused", "echo gho_notarealtoken\nexit 1");
+        assert_eq!(gh_token(&refused).await, None);
+        let silent = stand_in_gh("silent", "exit 0");
+        assert_eq!(gh_token(&silent).await, None);
+        let absent = silent.with_extension("absent");
+        assert_eq!(gh_token(&absent).await, None);
+        for gh in [refused, silent] {
+            let _ = std::fs::remove_file(gh);
+        }
+    }
+
+    #[test]
+    fn the_issue_grant_refusal_names_both_fixes() {
+        let said = no_issue_grant();
+        assert!(said.contains("YANTRA_GITHUB_TOKEN"), "{said}");
+        assert!(said.contains("gh auth token"), "{said}");
+        assert!(said.contains("gh auth login"), "{said}");
     }
 
     #[test]

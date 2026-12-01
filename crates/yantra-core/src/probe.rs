@@ -14,8 +14,8 @@
 //!
 //! [ADR-0019]: ../../../docs/adr/0019-a-probe-that-asks-a-machine-is-a-post.md
 
+use crate::clone::destination;
 use crate::ssh::{self, Exec, Ssh};
-use crate::tmux;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
@@ -58,6 +58,24 @@ pub async fn probe_on<E: Exec>(exec: &E, machine: &str, path: &str) -> Result<Pr
     })
 }
 
+/// The absolute form of a `~/…` path, which only its machine knows. Any other
+/// path comes back unchanged, and no machine is asked.
+pub async fn expand(machine: &str, path: &str) -> Result<String, Error> {
+    if !path.starts_with("~/") {
+        return Ok(path.to_owned());
+    }
+    let ssh = Ssh::new(ssh::machine_at(machine).ok_or(Error::NoStateDir)?)?;
+    expand_on(&ssh, path).await
+}
+
+/// The testable half, driven by the container fixture.
+pub async fn expand_on<E: Exec>(exec: &E, path: &str) -> Result<String, Error> {
+    let out = exec
+        .exec(&format!("printf '%s' {}", destination(path)))
+        .await?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// One round trip rather than two. The second question only makes sense when
 /// the first answers yes, and a person is waiting on both.
 ///
@@ -65,7 +83,7 @@ pub async fn probe_on<E: Exec>(exec: &E, machine: &str, path: &str) -> Result<Pr
 /// repository with no origin* are both "no origin here", and neither is a
 /// reason to fail a probe whose first question already succeeded.
 fn command(path: &str) -> String {
-    let quoted = tmux::sq(path);
+    let quoted = destination(path);
     format!(
         "if test -d {quoted}; then printf 'yes\\n'; git -C {quoted} remote get-url origin \
          2>/dev/null || true; else printf 'no\\n'; fi"
@@ -123,6 +141,51 @@ mod tests {
         assert!(
             built.contains("'/tmp/a b; rm -rf /'"),
             "the whole path is one quoted word: {built}"
+        );
+    }
+
+    /// #930: quoted whole, `~` is a directory called `~`, and `probe` then
+    /// denies a clone that `clone --into '~/…'` put there.
+    #[test]
+    fn a_path_under_home_is_completed_by_the_machine() {
+        let built = command("~/a b");
+        assert!(built.contains(r#"test -d "$HOME"/'a b';"#), "{built}");
+        assert!(built.contains(r#"git -C "$HOME"/'a b' remote"#), "{built}");
+    }
+
+    #[tokio::test]
+    async fn a_path_that_is_not_under_home_asks_no_machine() {
+        // No such machine: an ask would be an error.
+        let same = expand("no-such-machine.invalid", "/srv/x").await;
+        assert_eq!(same.expect("unchanged"), "/srv/x");
+    }
+
+    struct Home(std::sync::Mutex<Vec<String>>);
+
+    impl Exec for Home {
+        async fn exec(&self, command: &str) -> Result<ssh::Output, ssh::Error> {
+            self.0
+                .lock()
+                .expect("the commands")
+                .push(command.to_owned());
+            Ok(ssh::Output {
+                status: 0,
+                stdout: b"/Users/u/src/r".to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_machine_says_where_its_home_is() {
+        let machine = Home(std::sync::Mutex::new(Vec::new()));
+
+        let absolute = expand_on(&machine, "~/src/r").await.expect("answered");
+
+        assert_eq!(absolute, "/Users/u/src/r");
+        assert_eq!(
+            *machine.0.lock().expect("the commands"),
+            [r#"printf '%s' "$HOME"/'src/r'"#]
         );
     }
 }

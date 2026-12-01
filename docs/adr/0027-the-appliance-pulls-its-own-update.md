@@ -380,3 +380,34 @@ once the moved-tag problem bites.
 >
 > **What changed upstream of the reasoning:** the owner weighed a hand step on every release against
 > this limit and chose automation, 2026-11-12.
+
+> **2026-12-01, Y-813, accepted by the owner: the release job also publishes each tarball to a
+> mirror, and the updater tries the mirror first.** On the owner's network GitHub's release host
+> (`release-assets.githubusercontent.com`) gave 80 KB/s, so a nightly update took very long.
+> Cloudflare gave 22 MB/s.
+>
+> 1. **The mirror is Cloudflare R2.** The release workflow already deploys the landing page with
+>    Cloudflare's `wrangler`, so the account exists. Pages would not fit, because it limits each
+>    file to 25 MiB. The release job uploads each tarball to an R2 bucket after the `sign` job ends.
+> 2. **The updater fetches the tarball from the mirror first.** If the mirror fails or is slow to
+>    answer, the updater fetches it from the GitHub release, as before.
+> 3. **The signed `SHA256SUMS` still decides what installs.** The updater always fetches
+>    `SHA256SUMS` and its signature from GitHub, and checks the signature and the hash of the
+>    tarball. A mirror that serves a wrong or old file fails the hash check, and the updater falls
+>    back to GitHub. The mirror cannot change what is installed. Decisions 1 to 4 and every
+>    amendment above stand.
+> 4. **The mirror credential lives in the GitHub environment `release` only.** It is an R2 write
+>    token for that one bucket. It never goes on the box or on any machine, which keeps
+>    [CLAUDE.md §B4](../../CLAUDE.md) whole: the token is a CI secret, and it is not a fourth
+>    credential in `/etc/yantra/daemon.env`. The updater reads the bucket without a
+>    credential, through a public URL.
+>
+> **What changed upstream of the reasoning:** the decision to fetch from GitHub assumed GitHub's
+> release host is fast enough. On the owner's network it is not. The signature check, which is why
+> the source of the bytes did not matter, is unchanged.
+
+> **2026-12-01, Y-813, withdrawn by the owner the same day:** the mirror note above does not hold.
+> Releases stay on GitHub only, for nightly and stable, and the updater fetches from GitHub as
+> decisions 1 to 4 say. The owner asked for no second host. The box's tarball is 8 MB, so even
+> 80 KB/s finishes in under two minutes. Y-813 now measures a real nightly update on the box
+> before anything changes.
