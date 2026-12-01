@@ -320,6 +320,9 @@ start it with the `build-rows` workflow and `args.today`. It writes a report to
   the owner to make one in Settings, Devices.
 - **It runs up to three rows at once.** Rows that edit the same file do not run at the same time.
   CI tests only what a row changed: a docs or tracker change runs no Rust or web job, a web change runs the web jobs, and a Rust change runs the Rust jobs (owner, 2026-11-03, Y-607).
+- **It builds a chain in one run.** A row whose dependency the same run builds waits in the run and
+  starts when that dependency merges. If the dependency parks, the row is skipped. A run takes up to
+  eight rows. Owner, 2026-12-01 (Y-853): each link of a chain needed a new run, started by hand.
 - **It keeps rows apart and small rows short.** A row does not edit `tracker.md`, the session log,
   or any `llms.txt` or `README.md`. One record PR after the wave updates them for every merged row,
   which is the build loop's exception to §B5's same-PR rule. A small row skips the planner and the
