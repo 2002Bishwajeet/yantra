@@ -86,6 +86,12 @@
 //! command. A guest socket is not somebody attached, so a request that only a
 //! guest sees still notifies the owner.
 //!
+//! **A delegate's prompt enters through [`lend`]** ([ADR-0049] decisions 7
+//! and 11), with no socket: the same [`begin`] a `turn` frame reaches, behind
+//! a [`Quiet`] peer. Its turn is Claude's, in the delegation's mode. Held
+//! turns that include one join in the narrowest mode held, so a prompt the
+//! owner sent with full access lends the delegate's prompt nothing.
+//!
 //! **An upgrade is a `GET`**, so [`allowed`] is called by name before it, as
 //! in [`crate::terminal`]. Q5 holds: the socket's lifecycle is logged, and not
 //! one word of a prompt, a reply or a tool's output is.
@@ -96,6 +102,7 @@
 //! [ADR-0041]: ../../../docs/adr/0041-a-claude-keeper-holds-the-thread.md
 //! [ADR-0046]: ../../../docs/adr/0046-the-owner-types-sudo-in-an-owner-terminal.md
 //! [ADR-0048]: ../../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md
+//! [ADR-0049]: ../../../docs/adr/0049-the-owner-delegates-chat-threads-to-a-hub-account.md
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -108,7 +115,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::get;
 use serde::{Deserialize, Serialize};
@@ -173,6 +180,8 @@ const PIN: Duration = Duration::from_secs(4 * 60 * 60);
 /// How many events a slow socket may fall behind before it is closed, to
 /// reconnect from its cursor.
 const BACKLOG: usize = 4096;
+/// How long a thread has no turn before [`Registry::idle`] calls it idle.
+const SETTLE: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 struct Chats<I> {
@@ -569,6 +578,9 @@ struct Next {
     /// A room's turn, which keeps the model, effort and context length the
     /// thread runs with.
     room: bool,
+    /// A delegate's prompt (ADR-0049). The owner did not pick its mode for
+    /// this turn, so [`joined`] never gives it a wider one.
+    lent: bool,
 }
 
 impl Next {
@@ -585,15 +597,31 @@ impl Next {
 }
 
 /// The held turns as one: their texts joined with a blank line, with the last one's modes,
-/// model, effort and context length.
+/// model, effort and context length. When a delegate's prompt is among them, the turn runs in
+/// the narrowest mode held: the last one's mode would lend it what the owner picked for
+/// another prompt.
 fn joined(mut next: Vec<Next>) -> Option<Next> {
+    let lent = next.iter().any(|next| next.lent);
+    let narrowest = next.iter().map(|next| next.mode).min_by_key(|mode| width(*mode));
     let last = next.pop()?;
     let mut texts: Vec<String> = next.into_iter().map(|next| next.text).collect();
     texts.push(last.text);
     Some(Next {
         text: texts.join("\n\n"),
+        mode: narrowest.filter(|_| lent).unwrap_or(last.mode),
+        lent,
         ..last
     })
+}
+
+/// How much a mode lets a turn do with no request, the least first.
+fn width(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::Supervised => 0,
+        PermissionMode::AutoAcceptEdits => 1,
+        PermissionMode::Auto => 2,
+        PermissionMode::FullAccess => 3,
+    }
 }
 
 /// What a `notLoggedIn` failure names: whose login, where, as which account,
@@ -2083,6 +2111,48 @@ impl Registry {
         live.sockets() > guests
     }
 
+    /// Stops the turn of thread `thread`, as the `cancel` frame does, or with
+    /// `tasks` every background task too, as `stopAll` does. `false` is a
+    /// thread this daemon holds no keeper for.
+    pub(crate) fn stop(&self, workspace: &str, thread: &str, tasks: bool) -> bool {
+        let Some(live) = self.live(&format!("chat/{workspace}/{thread}")) else {
+            return false;
+        };
+        self.clear_next(&live);
+        live.command(if tasks {
+            Command::StopAll
+        } else {
+            Command::Cancel
+        });
+        true
+    }
+
+    /// Whether a turn runs, starts, keeps its checkpoint or waits in thread `id`.
+    fn turning(&self, id: &str) -> bool {
+        let held = self.lock();
+        held.claimed.contains(id)
+            || held.next.contains_key(id)
+            || held.lives.get(id).is_some_and(|live| live.unsettled())
+    }
+
+    /// Resolves once no turn runs or waits in thread `thread` of `workspace`.
+    /// It looks twice, [`SETTLE`] apart, because a queued turn's keeper
+    /// starts a moment after the last one ends. It reads memory only.
+    pub(crate) async fn idle(&self, workspace: &str, thread: &str) {
+        let id = format!("chat/{workspace}/{thread}");
+        let mut changed = self.changed();
+        loop {
+            if !self.turning(&id) {
+                tokio::time::sleep(SETTLE).await;
+                if !self.turning(&id) {
+                    return;
+                }
+            }
+            // A claim and a checkpoint's end bump nothing, so it also looks on a clock.
+            let _ = tokio::time::timeout(SETTLE * 4, changed.changed()).await;
+        }
+    }
+
     fn wait(&self, workspace: &str, thread: &str, phase: Phase) {
         if let Some(waits) = &self.waits {
             let _ = waits.send(Wait::new(workspace, thread, phase));
@@ -2593,6 +2663,36 @@ fn for_guest(text: String) -> String {
     text
 }
 
+/// The end of a prompt that no socket sent (ADR-0049 decision 11). It hears
+/// nothing, keeps the first refusal and drops every other frame.
+#[derive(Default)]
+struct Quiet(Option<(Kind, String)>);
+
+impl Peer for Quiet {
+    async fn hear(&mut self) -> Option<Heard> {
+        None
+    }
+
+    async fn say_text(&mut self, text: String) -> bool {
+        #[derive(Deserialize)]
+        struct Told {
+            kind: Kind,
+            said: String,
+        }
+        if self.0.is_none()
+            && text.starts_with(r#"{"type":"error""#)
+            && let Ok(told) = serde_json::from_str::<Told>(&text)
+        {
+            self.0 = Some((told.kind, told.said));
+        }
+        true
+    }
+
+    async fn ping(&mut self) -> bool {
+        true
+    }
+}
+
 /// The thread a socket is on.
 struct Here {
     place: Place,
@@ -2786,6 +2886,7 @@ async fn heard_frame<M: Machine, P: Peer>(
                         effort,
                         context,
                         room: false,
+                        lent: false,
                     };
                     let next = match &live {
                         Some(live) => match machine.registry().hold(live, next) {
@@ -3683,6 +3784,7 @@ async fn start_or_hold<M: Machine>(
             effort: next.effort,
             context: next.context,
             room: next.room,
+            lent: next.lent,
         };
         let turned = match here.harness {
             None => claude_turn(machine, name, &here.place, turn, unsubscribed).await?,
@@ -3867,6 +3969,7 @@ async fn acp_turn<M: Machine>(
         effort: None,
         context: None,
         room: false,
+        lent: false,
     }));
     Ok(Turned::Started(subscribed))
 }
@@ -4487,6 +4590,7 @@ async fn claude_next<M: Machine>(
         effort: None,
         context: None,
         room: true,
+        lent: false,
     };
     send_turn(machine, name, place, live, claude, turn).await;
     tracing::info!(
@@ -4969,6 +5073,7 @@ fn wake_on<M: Machine>(
                 effort: None,
                 context: None,
                 room: true,
+                lent: false,
             };
             match claude_turn(&machine, &name, &place, turn, false).await {
                 Ok(Turned::Started(_)) => {
@@ -4996,6 +5101,211 @@ fn wake_on<M: Machine>(
     })
 }
 
+/// What came of a prompt that no socket sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prompted {
+    /// Its turn started.
+    Started,
+    /// A turn runs in the thread, and this prompt waits for its end.
+    Queued,
+}
+
+/// Why a prompt that no socket sent started no turn. `said` is this daemon's
+/// own words, with no ssh or git text, no machine and no account.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unprompted {
+    pub status: StatusCode,
+    pub said: String,
+}
+
+impl Unprompted {
+    fn of(kind: Kind, said: String) -> Self {
+        let (status, fixed) = match kind {
+            Kind::UnknownThread => (StatusCode::NOT_FOUND, "the thread is gone"),
+            Kind::Busy => (
+                StatusCode::CONFLICT,
+                "a turn is starting in this thread; send the prompt again",
+            ),
+            // Its text is this daemon's own, and says what to send in its place.
+            Kind::BadFrame => {
+                return Self {
+                    status: StatusCode::BAD_REQUEST,
+                    said,
+                };
+            }
+            Kind::NotLoggedIn => (
+                StatusCode::CONFLICT,
+                "Claude is not logged in on the workspace's machine; the owner logs it in from the dashboard",
+            ),
+            Kind::Unreachable | Kind::Checkpoint | Kind::Diff | Kind::StopTask => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the workspace's machine could not be reached, or its git refused",
+            ),
+        };
+        Self {
+            status,
+            said: fixed.to_owned(),
+        }
+    }
+}
+
+/// A delegate's prompt (ADR-0049 decisions 7 and 11): with no `thread` it
+/// opens one in `workspace` and records `account` on its row, and with one it
+/// starts a turn there or queues behind the turn that runs, as the composer
+/// does. The turn is Claude's, in `mode`, with no model, effort or context
+/// length. It answers the thread's id.
+pub(crate) async fn lend(
+    registry: Registry,
+    workspace: &str,
+    thread: Option<&str>,
+    account: &str,
+    prompt: String,
+    mode: PermissionMode,
+) -> Result<(String, Prompted), Unprompted> {
+    let fleet = Fleet::of(workspace, registry).map_err(|said| {
+        tracing::warn!("chat {workspace}: {said}");
+        Unprompted::of(Kind::Unreachable, said)
+    })?;
+    lend_on(Arc::new(fleet), workspace, thread, account, prompt, mode).await
+}
+
+async fn lend_on<M: Machine>(
+    machine: Arc<M>,
+    name: &str,
+    thread: Option<&str>,
+    account: &str,
+    prompt: String,
+    mode: PermissionMode,
+) -> Result<(String, Prompted), Unprompted> {
+    let refuse = |kind, said: String| {
+        tracing::warn!("chat {name}: a delegated prompt was refused: {said}");
+        Unprompted::of(kind, said)
+    };
+    if prompt.trim().is_empty() {
+        return Err(refuse(Kind::BadFrame, "a turn needs some text".to_owned()));
+    }
+    let mut here = match thread {
+        None => None,
+        Some(id) => {
+            let place = match machine.find(id).await {
+                Ok(Some(place)) => place,
+                Ok(None) => return Err(refuse(Kind::UnknownThread, format!("no thread {id}"))),
+                Err(said) => return Err(refuse(Kind::Unreachable, said)),
+            };
+            match recalled(machine.as_ref(), &place).await {
+                Ok(None) => {}
+                Ok(Some((harness, _))) => {
+                    let said = format!(
+                        "this thread is {}'s, and a delegated turn runs Claude",
+                        harness.name()
+                    );
+                    return Err(refuse(Kind::BadFrame, said));
+                }
+                Err(said) => return Err(refuse(Kind::Unreachable, said)),
+            }
+            Some(Here {
+                place,
+                harness: None,
+                session: None,
+            })
+        }
+    };
+    let next = Next {
+        text: prompt,
+        mode,
+        interaction: Interaction::Build,
+        model: None,
+        effort: None,
+        context: None,
+        room: false,
+        lent: true,
+    };
+    let live = here
+        .as_ref()
+        .and_then(|here| machine.registry().live(&here.place.id));
+    let next = match (live, here.as_ref()) {
+        (Some(live), Some(here)) => match machine.registry().hold(&live, next) {
+            Ok(()) => {
+                tracing::info!("chat {name}: a delegated prompt waits for the running turn");
+                return Ok((thread::name(&here.place).to_owned(), Prompted::Queued));
+            }
+            Err(next) => next,
+        },
+        _ => next,
+    };
+    let (mut sub, mut early, mut quiet) = (None, None, Quiet::default());
+    let opens = here.is_none();
+    begin(
+        &machine, name, &mut here, &mut sub, &mut early, None, next, &mut quiet,
+    )
+    .await;
+    if opens && let Some(here) = &here {
+        opened_by(machine.as_ref(), name, &here.place, account).await;
+    }
+    match (quiet.0, here) {
+        (Some((kind, said)), _) => Err(refuse(kind, said)),
+        (None, Some(here)) => Ok((
+            thread::name(&here.place).to_owned(),
+            // A turn that started gave this call the keeper to follow.
+            if sub.is_some() {
+                Prompted::Started
+            } else {
+                Prompted::Queued
+            },
+        )),
+        (None, None) => Err(refuse(
+            Kind::Unreachable,
+            "the thread did not open".to_owned(),
+        )),
+    }
+}
+
+/// Records the account whose delegation opened the thread at `place`. A
+/// failed write leaves a thread that only the owner reaches.
+async fn opened_by<M: Machine>(machine: &M, name: &str, place: &Place, account: &str) {
+    let Some((store, key)) = stored_as(machine, place) else {
+        return;
+    };
+    let kept = store.put_opener(
+        &key.workspace,
+        &key.thread,
+        machine.machine(),
+        &key.place.branch,
+        &key.place.worktree,
+        account,
+    );
+    if let Err(error) = kept.await {
+        tracing::warn!(
+            "chat {name}: thread {} does not name {account}: {}",
+            key.thread,
+            chain(&error)
+        );
+    }
+}
+
+/// The last thing the agent wrote in thread `thread` of `workspace`, read
+/// from its transcript on the machine. It awaits ssh, so no `GET` calls it
+/// (ADR-0019): a task reads it when a delegated turn ends.
+pub(crate) async fn last_reply(
+    registry: Registry,
+    workspace: &str,
+    thread: &str,
+) -> Result<Option<String>, String> {
+    let fleet = Fleet::of(workspace, registry)?;
+    match fleet.find(thread).await? {
+        Some(place) => last_said_in(&fleet, &place).await,
+        None => Ok(None),
+    }
+}
+
+async fn last_said_in<M: Machine>(machine: &M, place: &Place) -> Result<Option<String>, String> {
+    let said = machine.history(place).await?.into_iter().rev();
+    Ok(said
+        .filter(|entry| entry.who == Who::Assistant)
+        .map(|entry| entry.text)
+        .find(|text| !text.trim().is_empty()))
+}
+
 /// Starts a home thread on `machine` with `prompt`, for `yantra chat new
 /// --home` (ADR-0046 decision 1.1), and answers its id. The turn runs with no
 /// socket, as a room's wake does.
@@ -5017,6 +5327,7 @@ pub async fn start_home(
         effort: None,
         context: None,
         room: false,
+        lent: false,
     };
     match claude_turn(&home, keep::HOME, &place, turn, false).await {
         Ok(Turned::Started(_)) => Ok(id),
@@ -5486,6 +5797,7 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                     effort: None,
                     context: None,
                     room: false,
+                    lent: false,
                 }],
             ))
             .expect("a queue serialises"),
@@ -9781,6 +10093,274 @@ mod tests {
         }
     }
 
+    /// ADR-0049 decisions 7 and 11: a delegated prompt opens a thread and
+    /// starts an ordinary Claude turn in the delegation's mode, with no
+    /// socket, and the row names the account.
+    #[tokio::test]
+    async fn a_delegated_prompt_opens_a_thread_and_starts_a_claude_turn_in_its_mode() {
+        let (store, _) = crate::store::tests::scratch();
+        let script = Arc::new(Script {
+            registry: Registry::default().storing(store.clone()),
+            ..Script::default()
+        });
+
+        let lent = lend_on(
+            Arc::clone(&script),
+            "web",
+            None,
+            "biswa",
+            "fix the build".to_owned(),
+            PermissionMode::AutoAcceptEdits,
+        )
+        .await;
+
+        assert_eq!(lent, Ok((THREAD.to_owned(), Prompted::Started)));
+        let mut claude = script.claude().await;
+        assert_eq!(
+            prompt_of(&claude.heard().await.expect("a line")),
+            "fix the build"
+        );
+        assert_eq!(*lock(&script.modes), [PermissionMode::AutoAcceptEdits]);
+        assert_eq!(*lock(&script.opened), 1);
+        assert_eq!(*lock(&script.checkpoints), 1, "checkpoint 0, as a tab's turn");
+        assert_eq!(*lock(&script.titled), ["fix the build"]);
+        let row = store.get("web", THREAD).await.expect("a read").expect("a row");
+        assert_eq!(row.opened_by.as_deref(), Some("biswa"));
+        // The registry holds its keeper, so the owner's tab attaches to it as to any turn.
+        assert_eq!(
+            script.registry.doing_in("web", THREAD).map(|doing| doing != Doing::Idle),
+            Some(true)
+        );
+    }
+
+    /// A prompt to an idle thread starts a turn there and records no account:
+    /// the route checked whose thread it is.
+    #[tokio::test]
+    async fn a_delegated_prompt_to_an_idle_thread_starts_a_turn_there() {
+        let (store, _) = crate::store::tests::scratch();
+        let script = Arc::new(Script {
+            threads: vec![place()],
+            registry: Registry::default().storing(store.clone()),
+            ..Script::default()
+        });
+
+        let lent = lend_on(
+            Arc::clone(&script),
+            "web",
+            Some(THREAD),
+            "biswa",
+            "again".to_owned(),
+            PermissionMode::Supervised,
+        )
+        .await;
+
+        assert_eq!(lent, Ok((THREAD.to_owned(), Prompted::Started)));
+        let mut claude = script.claude().await;
+        assert_eq!(prompt_of(&claude.heard().await.expect("a line")), "again");
+        assert_eq!(*lock(&script.opened), 0);
+        assert!(store.opened_by("biswa").await.expect("a read").is_empty());
+    }
+
+    /// ADR-0049 decision 7: a steer waits for the running turn, as the
+    /// composer's queue does. The joined turn then takes the narrowest mode
+    /// held, so the owner's full-access prompt lends the steer nothing.
+    #[tokio::test]
+    async fn a_delegated_steer_queues_and_the_joined_turn_runs_in_the_narrowest_mode() {
+        let script = Arc::new(Script {
+            threads: vec![place()],
+            ..Script::default()
+        });
+        let (mut tab, _served) = connect(Arc::clone(&script), Some(THREAD));
+        through(&mut tab, "queue").await;
+        tab.send(json!({"type": "turn", "text": "work", "mode": "full-access"}));
+        let mut claude = script.claude().await;
+        assert_eq!(prompt_of(&claude.heard().await.expect("a line")), "work");
+
+        let lent = lend_on(
+            Arc::clone(&script),
+            "web",
+            Some(THREAD),
+            "biswa",
+            "use the other branch".to_owned(),
+            PermissionMode::AutoAcceptEdits,
+        )
+        .await;
+        assert_eq!(lent, Ok((THREAD.to_owned(), Prompted::Queued)));
+        tab.send(json!({"type": "turn", "text": "and push", "mode": "full-access"}));
+        until_script(&script, |script| {
+            script
+                .registry
+                .lock()
+                .next
+                .get(&place().id)
+                .is_some_and(|next| next.len() == 2)
+        })
+        .await;
+
+        claude
+            .say(json!({"type": "result", "subtype": "success", "is_error": false}))
+            .await;
+        let mode = claude.heard().await.expect("a line");
+        assert_eq!(mode["request"]["subtype"], "set_permission_mode");
+        assert_eq!(
+            mode["request"]["mode"], "acceptEdits",
+            "not the owner's full access"
+        );
+        assert_eq!(
+            prompt_of(&claude.heard().await.expect("a line")),
+            "use the other branch\n\nand push"
+        );
+    }
+
+    #[test]
+    fn held_turns_join_in_the_last_ones_mode_unless_a_delegates_prompt_is_among_them() {
+        let turn = |mode, lent| Next {
+            mode,
+            lent,
+            ..typed("x")
+        };
+        let (edits, full) = (PermissionMode::AutoAcceptEdits, PermissionMode::FullAccess);
+
+        let owners = joined(vec![turn(edits, false), turn(full, false)]).expect("a turn");
+        assert_eq!((owners.mode, owners.lent), (full, false));
+        for held in [
+            vec![turn(edits, true), turn(full, false)],
+            vec![turn(full, false), turn(edits, true)],
+            vec![turn(full, false), turn(edits, true), turn(full, false)],
+        ] {
+            let one = joined(held).expect("a turn");
+            assert_eq!((one.mode, one.lent), (edits, true));
+        }
+        let supervised = joined(vec![
+            turn(full, true),
+            turn(PermissionMode::Supervised, false),
+            turn(PermissionMode::Auto, false),
+        ])
+        .expect("a turn");
+        assert_eq!(supervised.mode, PermissionMode::Supervised);
+    }
+
+    /// A refusal's words are this daemon's own: no ssh text reaches a delegate.
+    #[tokio::test]
+    async fn a_delegated_prompt_is_refused_in_the_daemons_own_words() {
+        let lend_to = async |script: Script, thread: Option<&'static str>, prompt: &'static str| {
+            let mode = PermissionMode::AutoAcceptEdits;
+            lend_on(Arc::new(script), "web", thread, "biswa", prompt.to_owned(), mode)
+                .await
+                .expect_err("refused")
+        };
+
+        let blank = lend_to(Script::default(), None, "  ").await;
+        assert_eq!(blank.status, StatusCode::BAD_REQUEST);
+
+        let gone = lend_to(Script::default(), Some(THREAD), "hi").await;
+        assert_eq!(
+            (gone.status, gone.said.as_str()),
+            (StatusCode::NOT_FOUND, "the thread is gone")
+        );
+
+        let acp = Script {
+            threads: vec![place()],
+            kept: Some((Harness::Opencode, SESSION.to_owned())),
+            ..Script::default()
+        };
+        let acp = lend_to(acp, Some(THREAD), "hi").await;
+        assert_eq!(acp.status, StatusCode::BAD_REQUEST);
+        assert!(acp.said.contains("a delegated turn runs Claude"), "{acp:?}");
+
+        let unreachable = Script {
+            unreachable: true,
+            ..Script::default()
+        };
+        let unreachable = lend_to(unreachable, None, "hi").await;
+        assert_eq!(unreachable.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!unreachable.said.contains("ssh"), "{unreachable:?}");
+
+        let reverting = Script {
+            threads: vec![place()],
+            ..Script::default()
+        };
+        reverting.registry.mark_reverting(&place().id);
+        let reverting = lend_to(reverting, Some(THREAD), "hi").await;
+        assert_eq!(reverting.status, StatusCode::CONFLICT, "{reverting:?}");
+    }
+
+    /// ADR-0049 decision 7: a stop is the composer's cancel, and it empties
+    /// the queue.
+    #[tokio::test]
+    async fn a_delegated_stop_interrupts_the_turn_and_empties_the_queue() {
+        let script = Arc::new(Script::default());
+        assert!(!script.registry.stop("web", THREAD, false), "no keeper");
+        let (mut tab, _served) = connect(Arc::clone(&script), None);
+        tab.send(json!({"type": "turn", "text": "work"}));
+        let mut claude = script.claude().await;
+        claude.heard().await;
+        tab.send(json!({"type": "turn", "text": "then this"}));
+        through(&mut tab, "queue").await;
+
+        assert!(script.registry.stop("web", THREAD, false));
+
+        assert_eq!(
+            claude.heard().await.expect("an interrupt")["request"]["subtype"],
+            "interrupt"
+        );
+        assert!(!script.registry.lock().next.contains_key(&place().id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_resolves_when_no_turn_runs_or_waits_in_the_thread() {
+        let registry = Registry::default();
+        let id = place().id;
+        registry.hold_for_test(&id, true);
+        let waiting = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.idle("web", THREAD).await }
+        });
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(!waiting.is_finished(), "a turn runs");
+
+        // The turn ends and a queued one starts within the settle time.
+        let live = registry.live(&id).expect("held");
+        live.set_busy(false);
+        tokio::time::sleep(SETTLE / 2).await;
+        live.set_busy(true);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(!waiting.is_finished(), "the queued turn runs");
+
+        live.set_busy(false);
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("idle resolves")
+            .expect("the wait ends");
+        // A thread this daemon holds no keeper for is idle.
+        registry.idle("web", "nothere").await;
+    }
+
+    #[tokio::test]
+    async fn the_last_reply_is_the_agents_last_text_and_none_for_a_thread_with_no_reply() {
+        let entry = |who, text: &str| logs::Entry {
+            who,
+            at: None,
+            text: text.to_owned(),
+            tools: Vec::new(),
+        };
+        let script = Script {
+            history: vec![
+                entry(Who::User, "fix it"),
+                entry(Who::Assistant, "Looking."),
+                entry(Who::Assistant, "Fixed in a.rs."),
+                entry(Who::Assistant, " "),
+                entry(Who::User, "thanks"),
+            ],
+            ..Script::default()
+        };
+        assert_eq!(
+            last_said_in(&script, &place()).await,
+            Ok(Some("Fixed in a.rs.".to_owned()))
+        );
+        assert_eq!(last_said_in(&Script::default(), &place()).await, Ok(None));
+    }
+
     fn queued(script: &Script) -> usize {
         script
             .registry
@@ -10691,6 +11271,7 @@ mod tests {
             effort: None,
             context: None,
             room: false,
+            lent: false,
         }
     }
 
