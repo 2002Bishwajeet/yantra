@@ -11,8 +11,8 @@ import { Eyebrow, Mono, Num, Text } from '@/m3/text/Text'
 import { Said } from '@/screens/session/Said'
 import type { Timeline, TurnDiff } from '@/screens/session/timeline'
 import { filesOf } from '@/screens/session/turnDiff.logic'
-import { WorkLog } from '@/screens/session/WorkLog'
-import { workRows } from '@/screens/session/workLog.logic'
+import { ToolLine } from '@/screens/session/ToolLine'
+import { timelineRows } from '@/screens/session/workLog.logic'
 import { type Gate, GateScreen } from './Gate'
 import { type Trouble, useWatch } from './useWatch'
 import { enter, VisitError, type VisitErrorKind } from './visit'
@@ -138,7 +138,7 @@ function nowOf(timeline: Timeline, trouble: Trouble | null): { state: MarkState;
 function Watching(props: { title: string | null; onEnded: (why: VisitErrorKind) => void }) {
   const { timeline, link, trouble, retry } = useWatch(props.onEnded)
   const agent = timeline.harness ? LABEL[timeline.harness] : 'The agent'
-  const rows = workRows(timeline, false)
+  const rows = timelineRows(timeline, false)
   const end = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
   const now = nowOf(timeline, trouble)
@@ -191,18 +191,17 @@ function Watching(props: { title: string | null; onEnded: (why: VisitErrorKind) 
           </EmptyState>
         ) : (
           rows.map((row) =>
-            row.kind === 'work' ? (
-              <WorkLog
-                harness={timeline.harness}
-                key={row.id}
-                said={(message) => <Said agent={agent} machine="" message={message} worktree={null} />}
-                work={row}
-              />
+            row.kind === 'end' ? (
+              <p className="chat__end" key={row.id}>
+                {row.label}
+              </p>
             ) : row.entry.kind === 'message' ? (
-              <Said agent={agent} key={row.entry.id} machine="" message={row.entry} worktree={null} you="Owner" />
-            ) : row.entry.kind === 'diff' ? (
+              <Said key={row.entry.id} machine="" message={row.entry} worktree={null} you="Owner" />
+            ) : row.entry.kind === 'tool' ? (
+              <ToolLine harness={timeline.harness} key={row.entry.id} tool={row.entry} />
+            ) : (
               <Changed diff={row.entry} key={row.entry.id} />
-            ) : null,
+            ),
           )
         )}
       </section>

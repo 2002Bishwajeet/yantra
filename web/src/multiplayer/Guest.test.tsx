@@ -141,10 +141,10 @@ describe('before the visit', () => {
     const talk = screen.getByRole('region', { name: 'Conversation' })
     expect(within(talk).getByText('Is the core crate green?')).toBeTruthy()
     expect(within(talk).getByText('Yes, 326 tests pass.')).toBeTruthy()
-    // The prompts are the owner's, so no message says "you".
+    // The prompts are the owner's, so the one label says "Owner" and no message says "you".
     expect(within(talk).getByText('Owner')).toBeTruthy()
     expect(within(talk).queryByText('you')).toBeNull()
-    expect(within(talk).getByText('Claude')).toBeTruthy()
+    expect(within(talk).queryByText('Claude')).toBeNull()
     expect(screen.getByRole('status').textContent).toContain('No turn is running')
   })
 

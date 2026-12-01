@@ -15,7 +15,7 @@ const ALLOWED = new Set([
   'm3/copyable/Copyable.tsx',
   'm3/kbd/Kbd.tsx',
   'screens/session/markdown/CodeBlock.tsx',
-  'screens/session/WorkLog.tsx',
+  'screens/session/ToolLine.tsx',
   'screens/session/Turns.tsx',
   'screens/session/GitActions.tsx',
   'screens/session/RunAsOwner.tsx',

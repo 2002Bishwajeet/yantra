@@ -251,10 +251,6 @@
   background: var(--md-sys-color-secondary-container);
 }
 
-.composer-control[data-tone="warning"] {
-  color: var(--md-sys-color-error);
-}
-
 .composer-control__icon {
   flex: none;
   width: 18px;
