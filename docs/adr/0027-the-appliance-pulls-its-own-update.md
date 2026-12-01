@@ -405,3 +405,9 @@ once the moved-tag problem bites.
 > **What changed upstream of the reasoning:** the decision to fetch from GitHub assumed GitHub's
 > release host is fast enough. On the owner's network it is not. The signature check, which is why
 > the source of the bytes did not matter, is unchanged.
+
+> **2026-12-01, Y-813, withdrawn by the owner the same day:** the mirror note above does not hold.
+> Releases stay on GitHub only, for nightly and stable, and the updater fetches from GitHub as
+> decisions 1 to 4 say. The owner asked for no second host. The box's tarball is 8 MB, so even
+> 80 KB/s finishes in under two minutes. Y-813 now measures a real nightly update on the box
+> before anything changes.
