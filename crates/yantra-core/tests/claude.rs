@@ -1,7 +1,8 @@
 //! Y-356 against a real `claude` in the podman fixture, per §B3: a chat turn
 //! streams, resumes, asks before a tool and stops when it is cancelled, and
 //! (Y-424) reads an image pasted into the chat, (Y-565) writes nothing in
-//! plan mode, and (Y-658) keeps a background task alive after its turn.
+//! plan mode, (Y-658) keeps a background task alive after its turn, and
+//! (Y-858) takes a message into the turn that runs.
 //!
 //! It logs in with the owner's own credentials, copied in read-only
 //! (docs/development.md#testing). Without them it skips, and
@@ -469,5 +470,184 @@ async fn a_real_claude_background_task_outlives_its_turn() -> Result<()> {
         "a wake turn opens after the first ends: {seen:?}"
     );
     assert!(text(&seen).contains("WAKE_DONE"), "{seen:?}");
+    Ok(())
+}
+
+fn is_user_text(event: &Event) -> bool {
+    matches!(event, Event::ContentDelta(delta) if delta.stream_kind == StreamKind::UserText)
+}
+
+fn is_answer(event: &Event) -> bool {
+    matches!(event, Event::ContentDelta(delta) if delta.stream_kind == StreamKind::AssistantText)
+}
+
+/// Y-858: a line written during a turn reaches that turn at its next tool
+/// result, and Claude's copy says where. A line the turn does not read before
+/// it ends is still read: in that turn, or in the one Claude opens for it.
+/// Stop unsends a line Claude has not read, so no turn opens for it.
+#[tokio::test]
+async fn a_real_claude_takes_a_message_into_the_running_turn() -> Result<()> {
+    let Some((_fixture, ssh, place)) = signed_in("steer").await? else {
+        return Ok(());
+    };
+    let prompt = |text| Prompt {
+        text,
+        mode: PermissionMode::FullAccess,
+        interaction: Interaction::Build,
+        model: None,
+        effort: None,
+        context: None,
+    };
+    let (session, mut events) = Session::start(
+        &ssh,
+        &place,
+        &prompt(
+            "Run `sleep 6` with the Bash tool two times, one call after the other, \
+             not in parallel. Then answer with one short sentence.",
+        ),
+    )?;
+
+    // Part one: two tool calls, and a message sent during the first.
+    let mut seen = Vec::new();
+    let mut steered = false;
+    tokio::time::timeout(PATIENCE, async {
+        while let Some(next) = events.recv().await {
+            if let Event::RequestOpened(opened) = &next.event {
+                session.answer(&opened.request_id, Decision::Accept, None)?;
+            }
+            if matches!(next.event, Event::ItemStarted(_)) && !steered {
+                steered = true;
+                assert!(session.steers(), "this claude wrote the prompt back");
+                session.steer("End your final answer with the word PINEAPPLE.")?;
+            }
+            let done = matches!(next.event, Event::TurnCompleted(_));
+            seen.push(next.event);
+            if done {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+        bail!("the events ended before turn.completed: {seen:?}")
+    })
+    .await
+    .with_context(|| format!("the turn took longer than {PATIENCE:?}: {seen:?}"))??;
+    eprintln!(
+        "part one: {:?}",
+        seen.iter()
+            .filter(|event| !is_answer(event))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        completed(&seen).map(|done| done.state),
+        Some(TurnState::Completed),
+        "{seen:?}"
+    );
+    assert_eq!(
+        seen.iter()
+            .filter(|event| **event == Event::TurnStarted)
+            .count(),
+        1,
+        "the message opened no turn: {seen:?}"
+    );
+    let drawn = seen
+        .iter()
+        .position(is_user_text)
+        .with_context(|| format!("Claude wrote the message back: {seen:?}"))?;
+    let read_at = seen
+        .iter()
+        .position(|event| matches!(event, Event::ItemCompleted(_)))
+        .context("a tool result")?;
+    let answered = seen.iter().rposition(is_answer).context("an answer")?;
+    assert!(read_at < drawn, "at a tool result: {seen:?}");
+    assert!(drawn < answered, "before the last answer: {seen:?}");
+    assert!(text(&seen[drawn..]).contains("PINEAPPLE"), "{seen:?}");
+    assert!(session.steering().is_empty(), "nothing is in flight");
+
+    // Part two: no tool, so the turn has no step to read the message at.
+    session.send_turn(&prompt(
+        "Count from 1 to 40, one number per line, with no tools.",
+    ))?;
+    let mut seen = Vec::new();
+    let mut steered = false;
+    let mut ended = 0;
+    tokio::time::timeout(PATIENCE, async {
+        while let Some(next) = events.recv().await {
+            if is_answer(&next.event) && !steered {
+                steered = true;
+                session.steer("Now say only the word KIWI.")?;
+            }
+            let done = matches!(next.event, Event::TurnCompleted(_));
+            seen.push(next.event);
+            if done {
+                ended += 1;
+                if seen.iter().any(is_user_text) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                if ended == 2 {
+                    bail!("two turns ended and the message was not read: {seen:?}");
+                }
+            }
+        }
+        bail!("the events ended before the message was read: {seen:?}")
+    })
+    .await
+    .with_context(|| format!("the message was not read within {PATIENCE:?}: {seen:?}"))??;
+    eprintln!(
+        "part two: {ended} turn(s): {:?}",
+        seen.iter()
+            .filter(|event| !is_answer(event))
+            .collect::<Vec<_>>()
+    );
+    let drawn = seen.iter().position(is_user_text).context("drawn")?;
+    assert!(text(&seen[drawn..]).contains("KIWI"), "{seen:?}");
+    assert_eq!(
+        completed(&seen).map(|done| done.state),
+        Some(TurnState::Completed),
+        "{seen:?}"
+    );
+
+    // Part three: Stop unsends a message Claude has not read, so no turn opens for it.
+    session.send_turn(&prompt(
+        "Run `sleep 8` with the Bash tool once. Then answer with one short sentence.",
+    ))?;
+    let mut seen = Vec::new();
+    tokio::time::timeout(PATIENCE, async {
+        while let Some(next) = events.recv().await {
+            // Claude asks nobody about a `sleep`.
+            if matches!(next.event, Event::ItemStarted(_)) {
+                session.steer("Now say only the word MANGO.")?;
+                session.cancel();
+            }
+            let done = matches!(next.event, Event::TurnCompleted(_));
+            seen.push(next.event);
+            if done {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+        bail!("the events ended before turn.completed: {seen:?}")
+    })
+    .await
+    .with_context(|| format!("the stopped turn did not end within {PATIENCE:?}: {seen:?}"))??;
+    assert_eq!(
+        completed(&seen).map(|done| done.state),
+        Some(TurnState::Cancelled),
+        "{seen:?}"
+    );
+    let mut later = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(next) = events.recv().await {
+            later.push(next.event);
+        }
+    })
+    .await;
+    session.close();
+    eprintln!("part three: after the stop: {later:?}");
+    assert!(
+        !seen.iter().chain(&later).any(is_user_text),
+        "Claude read a message that was unsent: {seen:?} {later:?}"
+    );
+    assert!(
+        !later.contains(&Event::TurnStarted),
+        "Claude opened a turn for a message that was unsent: {later:?}"
+    );
     Ok(())
 }
