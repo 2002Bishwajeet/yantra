@@ -1,0 +1,48 @@
+{
+  "extends": "busy",
+  "delegations": {
+    "hub": "cachyos-g14",
+    "delegations": [
+      {
+        "account": "biswa",
+        "passkey": "iPhone",
+        "made": 1788609600,
+        "ends": 1789214400,
+        "mode": "auto-accept-edits",
+        "workspaces": [
+          {
+            "name": "yantra-web",
+            "machine": "cachyos-g14",
+            "repo": "2002Bishwajeet/yantra"
+          }
+        ],
+        "uses": [
+          {
+            "at": 1788692400,
+            "action": "steer",
+            "workspace": "yantra-web",
+            "thread": "1a2b3c4d5e6f7a8b",
+            "promptBytes": 96,
+            "promptSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+          },
+          {
+            "at": 1788688800,
+            "action": "start",
+            "workspace": "yantra-web",
+            "thread": "1a2b3c4d5e6f7a8b",
+            "promptBytes": 412,
+            "promptSha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+          }
+        ],
+        "refused": [
+          {
+            "at": 1788694200,
+            "action": "GET /workspaces",
+            "status": 403,
+            "said": "outside the delegated routes"
+          }
+        ]
+      }
+    ]
+  }
+}

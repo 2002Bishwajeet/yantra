@@ -552,6 +552,56 @@
   padding-inline-start: 20px;
 }
 
+/* ADR-0049: the approval sheet's fields, and a delegation's uses. */
+.delegations__field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.delegations__field > p {
+  margin: 0;
+}
+
+.delegations__picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Three long labels do not fit a phone at the kit's padding, so the group takes the sheet's width. */
+.delegations__field .m3-segmented {
+  width: 100%;
+}
+
+.delegations__field .m3-segment {
+  gap: 4px;
+  min-width: 0;
+  padding: 0 6px;
+}
+
+/* The uses row lines up with the rows above it. */
+.delegations__log {
+  padding: 0 8px 0 16px;
+}
+
+.delegations__uses {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 0 12px;
+  list-style: none;
+}
+
+.delegations__use {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* A failed write's row sits inset under the row it failed on. */
 .devices__failed {
   padding: 0 8px 8px;

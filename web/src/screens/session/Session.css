@@ -694,6 +694,20 @@
   white-space: nowrap;
 }
 
+/* ADR-0049: who started a delegate's thread. It gives way to the title first, then truncates. */
+.chat__by {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* On a phone the one-row header has no room for it, and the thread menu says it on each row. */
+[data-shell="phone"] .session__chatbar .chat__by {
+  display: none;
+}
+
 /* Y-757: empty, it is a live region and nothing to see, so on a phone it takes no gap in the one-row header. */
 [data-shell="phone"] .chat__added:empty {
   position: absolute;

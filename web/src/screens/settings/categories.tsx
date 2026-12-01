@@ -1,8 +1,9 @@
 import type { ComponentType, ReactNode } from 'react'
-import { Bell, Bot, Info, KeyRound, Palette, Plug, SlidersHorizontal } from 'lucide-react'
+import { Bell, Bot, Handshake, Info, KeyRound, Palette, Plug, SlidersHorizontal } from 'lucide-react'
 import { About } from './About'
 import { Agents } from './Agents'
 import { Appearance } from './Appearance'
+import { Delegations } from './Delegations'
 import { Devices } from './Devices'
 import { General } from './General'
 import { Notifications } from './Notifications'
@@ -18,7 +19,7 @@ export type Category = {
   Screen: ComponentType
 }
 
-/** The register's seven categories, in the boards' order; Devices is ADR-0044's. */
+/** The register's categories, in the boards' order; Devices is ADR-0044's and Delegations is ADR-0049's. */
 export const CATEGORIES: readonly Category[] = [
   {
     id: 'general',
@@ -67,6 +68,14 @@ export const CATEGORIES: readonly Category[] = [
     icon: <KeyRound />,
     blurb: 'The passkeys that open Yantra, and the devices they signed in.',
     Screen: Devices,
+  },
+  {
+    id: 'delegations',
+    label: 'Delegations',
+    group: 'Appliance',
+    icon: <Handshake />,
+    blurb: 'The hub accounts that may start Chat threads for you, and what each one did.',
+    Screen: Delegations,
   },
   {
     id: 'about',

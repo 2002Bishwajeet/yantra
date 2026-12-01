@@ -32,6 +32,8 @@ export const keys = {
   sessions: () => ['sessions'] as const,
   /** The passkeys and signed-in devices (ADR-0044); apart from `sessions`, which are tmux's. */
   devices: () => ['devices'] as const,
+  /** The hub accounts the owner lent Chat threads to (ADR-0049). */
+  delegations: () => ['delegations'] as const,
   /** One join code per machine the page offers the command to. */
   joinCode: (machine: string) => ['join-code', machine] as const,
   /** The whole sweep, or one machine's report under it. */

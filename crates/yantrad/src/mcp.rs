@@ -139,6 +139,9 @@ async fn mcp<I: Inventory + Clone + Send + Sync + 'static>(
     if matches!(who, Who::Reader(_)) {
         return Err(Refused::ReadOnly);
     }
+    if matches!(who, Who::Delegate { .. }) {
+        return Err(Refused::DelegateScope);
+    }
     if let Who::Agent { workspace, .. } = &who
         && thread_workspace(&headers).is_some_and(|named| named != workspace)
     {
@@ -240,6 +243,7 @@ async fn tool<I>(state: &Served<I>, who: &Who, reader: &Reader, label: &str, cal
         Who::Agent { workspace, .. } => &state.rooms.scoped(workspace),
         Who::Owner(..) => &state.rooms,
         Who::Reader(_) => return outcome(Err("this session is read-only".to_owned())),
+        Who::Delegate { .. } => return outcome(Err("a delegate reaches no room".to_owned())),
     };
     let said = match call {
         Call::Send { room, text } => rooms
@@ -337,6 +341,7 @@ fn may_reach(who: &Who, rooms: &Rooms, name: &str) -> Result<(), Refused> {
     let workspace = match who {
         Who::Owner(..) => return Ok(()),
         Who::Reader(_) => return Err(Refused::ReadOnly),
+        Who::Delegate { .. } => return Err(Refused::DelegateScope),
         Who::Agent { workspace, .. } => workspace,
     };
     let home = rooms.view(name).map_err(missing)?.0.workspace;
@@ -355,6 +360,7 @@ fn may_call(who: &Who, rooms: &Rooms, name: &str) -> Result<(), Refused> {
     match who {
         Who::Agent { workspace, .. } if !rooms.admits(name, workspace) => Err(Refused::AgentScope),
         Who::Reader(_) => Err(Refused::ReadOnly),
+        Who::Delegate { .. } => Err(Refused::DelegateScope),
         Who::Owner(..) | Who::Agent { .. } => Ok(()),
     }
 }
@@ -823,6 +829,7 @@ async fn post_message<I: Inventory + Clone + Send + Sync + 'static>(
             state.rooms.post(&name, &label, &post.text)
         }
         Who::Reader(_) => return Err(Refused::ReadOnly),
+        Who::Delegate { .. } => return Err(Refused::DelegateScope),
         Who::Agent { caller, workspace } => {
             let label = format!("{} · {workspace}", machine.name);
             let reader = Reader {

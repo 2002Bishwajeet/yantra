@@ -108,6 +108,9 @@ pub struct Fleet {
     /// Web Push to the installed dashboards (ADR-0047). `None` only in a
     /// test that needs none.
     pub push: Option<crate::push::Push>,
+    /// Each delegation's uses and budget (ADR-0049 decisions 10 and 12), in
+    /// memory only.
+    pub delegations: crate::delegation::Delegations,
 }
 
 /// What `serve` knew at start and no look changes: for `GET /api/about` and
@@ -174,6 +177,7 @@ impl Default for Fleet {
             carry: crate::carry::Slots::default(),
             guests: crate::guest::Leases::default(),
             push: None,
+            delegations: crate::delegation::Delegations::default(),
         }
     }
 }

@@ -22,6 +22,8 @@ import type {
   Cloning,
   Commands,
   Connection,
+  DelegationTerms,
+  Delegations,
   Device,
   Event,
   Guest,
@@ -769,6 +771,53 @@ export const guestVisit = {
   "title": "Fix the flaky test"
 } satisfies GuestVisit
 
+export const delegationTerms = {
+  "account": "biswa",
+  "days": 7,
+  "mode": "auto-accept-edits",
+  "workspaces": [
+    "mcp-gateway"
+  ]
+} satisfies DelegationTerms
+
+export const delegations = {
+  "delegations": [
+    {
+      "account": "biswa",
+      "ends": 1796688000,
+      "made": 1796083200,
+      "mode": "auto-accept-edits",
+      "passkey": "iPhone",
+      "refused": [
+        {
+          "action": "GET /workspaces",
+          "at": 1796090400,
+          "said": "outside the delegated routes",
+          "status": 403
+        }
+      ],
+      "uses": [
+        {
+          "action": "start",
+          "at": 1796086800,
+          "promptBytes": 412,
+          "promptSha256": "7897f0894282f5d6c35a6d185af7aaa5992c8dd0bfe88e2cba02645a8fe70ef1",
+          "thread": "5a1b2c3d4e5f6a7b",
+          "workspace": "mcp-gateway"
+        }
+      ],
+      "workspaces": [
+        {
+          "machine": "cachyos-g14",
+          "name": "mcp-gateway",
+          "repo": "2002Bishwajeet/mcp-gateway"
+        }
+      ]
+    }
+  ],
+  "hub": "yantra-box"
+} satisfies Delegations
+
 export const here = {
   "machine": "iphone"
 } satisfies Here
@@ -929,6 +978,7 @@ export const threads = [
     "from": "main",
     "id": "0a1b2c3d4e5f6a7b",
     "issue": null,
+    "openedBy": null,
     "pr": {
       "state": "none"
     },
@@ -944,6 +994,7 @@ export const threads = [
     "from": "main",
     "id": "1a1b2c3d4e5f6a7b",
     "issue": "2002Bishwajeet/yantra#488",
+    "openedBy": null,
     "pr": {
       "number": 512,
       "state": "open",
@@ -961,6 +1012,7 @@ export const threads = [
     "from": "main",
     "id": "2a1b2c3d4e5f6a7b",
     "issue": null,
+    "openedBy": null,
     "pr": {
       "number": 511,
       "state": "closed",
@@ -978,6 +1030,7 @@ export const threads = [
     "from": "main",
     "id": "3a1b2c3d4e5f6a7b",
     "issue": null,
+    "openedBy": null,
     "pr": {
       "number": 510,
       "state": "merged",
@@ -995,6 +1048,7 @@ export const threads = [
     "from": "main",
     "id": "4a1b2c3d4e5f6a7b",
     "issue": null,
+    "openedBy": null,
     "pr": {
       "said": "no GitHub grant — run `yantra github login`",
       "state": "unknown"
@@ -1014,6 +1068,7 @@ export const threadsOffline = [
     "from": null,
     "id": "5a1b2c3d4e5f6a7b",
     "issue": null,
+    "openedBy": null,
     "pr": {
       "said": "the machine is offline",
       "state": "unknown"
@@ -1030,6 +1085,7 @@ export const threadsOffline = [
     "from": null,
     "id": "6a1b2c3d4e5f6a7b",
     "issue": null,
+    "openedBy": null,
     "pr": {
       "said": "the thread's worktree is gone",
       "state": "unknown"
@@ -1049,6 +1105,7 @@ export const machineThreads = [
     "from": null,
     "id": "5a1b2c3d4e5f6a7b",
     "issue": null,
+    "openedBy": null,
     "pr": {
       "said": "the machine is offline",
       "state": "unknown"
@@ -1066,6 +1123,7 @@ export const machineThreads = [
     "from": null,
     "id": "6a1b2c3d4e5f6a7b",
     "issue": null,
+    "openedBy": null,
     "pr": {
       "state": "none"
     },

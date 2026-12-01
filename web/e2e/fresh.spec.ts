@@ -21,6 +21,7 @@ const CATEGORIES = [
   ['agents', 'Agents'],
   ['appearance', 'Appearance'],
   ['devices', 'Devices'],
+  ['delegations', 'Delegations'],
   ['about', 'About'],
 ] as const
 
@@ -148,6 +149,7 @@ const PRESSES: Record<string, Record<string, Expect>> = {
     'Make a code': text('ABCD2345'),
     'Make a token': text('Zm9yLXRoZS1maXh0dXJlLW9ubHktbm90LWEtdG9rZW4'),
   },
+  'settings-delegations': { ...SETTINGS_NAV, Lend: dialog },
   'settings-about': {
     ...SETTINGS_NAV,
     Show: expanded,

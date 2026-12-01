@@ -125,6 +125,8 @@ function defaults() {
     rooms: {},
     // Y-845: each guest link and visit, with the workspace and the thread it is to. The `guests` scenario fills it.
     guests: [],
+    // ADR-0049: GET /api/delegations. The `delegations` scenario fills it.
+    delegations: { hub: 'cachyos-g14', delegations: [] },
     // ADR-0044: GET /api/passkey. This browser is the first session.
     signedOut: false,
     devices: {
@@ -397,6 +399,48 @@ const routes = [
     return [200, { ceremony: 'sign-in', options: { publicKey: assertion(request) } }]
   }],
   ['POST', /^\/api\/passkey\/login\/finish$/, (s) => finished(s, s.signingIn ?? 'device')],
+  // ADR-0049: delegation.rs's owner routes. The approval keeps its terms with the ceremony, as passkey.rs does.
+  ['GET', /^\/api\/delegations$/, (s) => [200, s.delegations]],
+  [
+    'POST',
+    /^\/api\/delegations\/approve\/start$/,
+    (s, __, sent, request) => {
+      if (sent.account === 'ghost') return [404, 'this hub has no account ghost']
+      if (sent.account === 'root') return [400, 'the account root takes no delegation: root holds every right on this hub']
+      if (![1, 7, 30].includes(sent.days)) return [400, 'a delegation lives 1, 7 or 30 days']
+      const loaded = s.workspaces.data.filter((one) => one.loaded === 'yes')
+      const lent = sent.workspaces.map((name) => loaded.find((one) => one.name === name))
+      if (lent.length === 0 || lent.includes(undefined)) return [404, 'workspace does not load']
+      s.approving = { terms: sent, lent: lent.map((one) => ({ name: one.name, machine: one.machine, repo: `2002Bishwajeet/${one.name}` })) }
+      return [200, { ceremony: 'delegate', options: { publicKey: assertion(request) }, workspaces: s.approving.lent }]
+    },
+  ],
+  [
+    'POST',
+    /^\/api\/delegations\/approve\/finish$/,
+    (s, __, sent) => {
+      const approving = s.approving
+      s.approving = undefined
+      if (!approving) return [400, 'the sign-in took longer than 5 minutes, or it already finished. Start again.']
+      if (JSON.stringify(sent.terms) !== JSON.stringify(approving.terms)) {
+        return [400, 'the approval is for other fields than the ones sent. Open the sheet again and approve what it shows.']
+      }
+      const { account, days, mode } = approving.terms
+      const passkey = s.devices.sessions.find((one) => one.this_device)?.passkey ?? 'iPhone'
+      const made = { account, passkey, made: FIXTURE_NOW, ends: FIXTURE_NOW + days * 86400, mode, workspaces: approving.lent, uses: [], refused: [] }
+      s.delegations.delegations = [...s.delegations.delegations.filter((one) => one.account !== account), made]
+      return [201, made]
+    },
+  ],
+  [
+    'DELETE',
+    /^\/api\/delegations\/([^/]+)$/,
+    (s, [account]) => {
+      if (!s.delegations.delegations.some((one) => one.account === account)) return [404, `the account ${account} holds no delegation`]
+      s.delegations.delegations = s.delegations.delegations.filter((one) => one.account !== account)
+      return [204]
+    },
+  ],
   [
     'DELETE',
     /^\/api\/passkey\/([^/]+)$/,

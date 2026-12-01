@@ -7,12 +7,14 @@
  */
 import { useEffect, useId, useRef, useState, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
+import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { ChevronDown, Diff, Plus, SquareTerminal, UserPlus } from 'lucide-react'
 import type { ChatTarget } from '@/api/chat'
+import { startedBy } from '@/api/delegation'
 import { useGithub, useGithubReadiness } from '@/api/hooks'
 import { useThreads } from '@/api/mutations'
-import { useThreadStates } from '@/api/queries'
+import { aboutQuery, useThreadStates } from '@/api/queries'
 import { grant } from '@/lib/github'
 import { Guests, type GuestSheet } from '@/multiplayer/Guests'
 import { ConnectSheet } from '@/screens/settings/ConnectSheet'
@@ -101,6 +103,10 @@ function WorkspaceHeader(props: ChatHeaderProps & { workspace: string }) {
   const title = current ? threadTitle(current) : active ? 'Thread' : 'New thread'
   const readOnly = readOnlyWhy(current)
   useEffect(() => onReadOnly?.(readOnly), [onReadOnly, readOnly])
+  // ADR-0049 decision 11: a thread a delegate opened says who started it. About names the hub,
+  // and it is read only when such a thread is listed.
+  const about = useQuery({ ...aboutQuery(), enabled: shown?.some((one) => one.openedBy) ?? false }).data
+  const lent = current?.openedBy ? startedBy(current.openedBy, about) : null
   const groupId = useId()
   const noTerminal = useId()
   // The daemon's per-thread PR reason names the CLI when no grant is held, so the menu says it once and offers the sign-in (Y-753).
@@ -123,7 +129,10 @@ function WorkspaceHeader(props: ChatHeaderProps & { workspace: string }) {
           </>
         ) : null}
         <Menu onOpenChange={setOpen}>
-          <MenuTrigger className="chat__title m3-interactive" aria-label={`Threads, ${title}`}>
+          <MenuTrigger
+            className="chat__title m3-interactive"
+            aria-label={lent ? `Threads, ${title}, ${lent}` : `Threads, ${title}`}
+          >
             <span className="chat__title-text">{title}</span>
             <ChevronDown aria-hidden="true" />
           </MenuTrigger>
@@ -178,10 +187,11 @@ function WorkspaceHeader(props: ChatHeaderProps & { workspace: string }) {
                       const isWorking = one.state === 'working'
                       const doing = isWorking ? (one.since === null ? 'Working' : `Working · ${elapsed(one.since, now)}`) : 'Idle'
                       const presence = presenceWord(one, now)
+                      const by = one.openedBy ? startedBy(one.openedBy, about) : null
                       return (
                         <MenuLinkItem
                           aria-current={one.id === active ? 'true' : undefined}
-                          aria-label={`${name}${one.from ? `, from ${one.from}` : ''}${presence ? `, ${presence}` : ''}, ${doing}, ${mark.word}`}
+                          aria-label={`${name}${by ? `, ${by}` : ''}${one.from ? `, from ${one.from}` : ''}${presence ? `, ${presence}` : ''}, ${doing}, ${mark.word}`}
                           className="threads__row"
                           key={one.id}
                           render={
@@ -189,6 +199,11 @@ function WorkspaceHeader(props: ChatHeaderProps & { workspace: string }) {
                           }
                         >
                           <span className="threads__title">{name}</span>
+                          {by ? (
+                            <Text className="threads__by" scale="body-small" tone="variant">
+                              {by}
+                            </Text>
+                          ) : null}
                           {one.from ? (
                             <Text className="threads__from" scale="body-small" tone="variant">
                               from {one.from}
@@ -237,6 +252,11 @@ function WorkspaceHeader(props: ChatHeaderProps & { workspace: string }) {
             </MenuItem>
           </MenuPopup>
         </Menu>
+        {lent ? (
+          <Text className="chat__by" scale="body-small" title={lent} tone="variant">
+            {lent}
+          </Text>
+        ) : null}
       </nav>
       {thread ? <Guests onSheet={setGuestSheet} sheet={guestSheet} thread={thread} warm={open} workspace={workspace} /> : null}
       {/* An icon, as T3 Code draws it: a labelled button wraps the desktop header onto two lines. */}

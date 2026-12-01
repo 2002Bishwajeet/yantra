@@ -12,6 +12,7 @@ const CATEGORIES = [
   { id: 'agents', label: 'Agents', shows: 'Claude Code' },
   { id: 'appearance', label: 'Appearance', shows: 'Colour' },
   { id: 'devices', label: 'Devices', shows: 'A code for one new device' },
+  { id: 'delegations', label: 'Delegations', shows: 'Chat threads for one hub account' },
   { id: 'about', label: 'About', shows: 'Technical details' },
 ] as const
 

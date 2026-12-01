@@ -3,9 +3,11 @@
 //!
 //! **The daemon keeps the hash of each token, never the token** (decision 6),
 //! so a copy of `passkeys.toml` signs nobody in. The file holds the passkeys'
-//! public keys and the sessions; codes, ceremonies and agent tokens live in
-//! memory only. Every change to the file is written whole and renamed into
+//! public keys, the sessions and the delegation rows ([ADR-0049]); codes,
+//! ceremonies and agent tokens live in memory only. Every change to the file is written whole and renamed into
 //! place, as `layout.rs` does, at mode `0600` (decision 7).
+//!
+//! [ADR-0049]: ../../../docs/adr/0049-the-owner-delegates-chat-threads-to-a-hub-account.md
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -25,6 +27,7 @@ use webauthn_rs::prelude::{
     PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Url, Uuid,
     Webauthn, WebauthnBuilder, WebauthnError,
 };
+use yantra_core::chat::PermissionMode;
 use yantra_core::inventory::Inventory;
 
 use crate::heartbeat::Fleet;
@@ -39,6 +42,7 @@ pub const SESSION_LIFE: u64 = 30 * 24 * 60 * 60;
 const CODE_LIFE: u64 = 10 * 60;
 /// The ceremony state stays 5 minutes (decision 1).
 const CEREMONY_LIFE: u64 = 5 * 60;
+const DAY: u64 = 24 * 60 * 60;
 /// Five wrong codes in a row from one node void every open code for that
 /// node (decision 2, and decision 8's 2026-11-12 note).
 const WRONG_LIMIT: u32 = 5;
@@ -83,6 +87,12 @@ pub enum Error {
     Relying(String),
     #[error("could not write {}", .0.display())]
     Unwritable(PathBuf, #[source] std::io::Error),
+    #[error(
+        "the approval is for other fields than the ones sent. Open the sheet again and approve what it shows."
+    )]
+    OtherFields,
+    #[error("the passkey did not verify the person. Approve with a fingerprint, a face or a PIN.")]
+    Unverified,
 }
 
 /// One enrolled passkey: its name, when it was made, and its public key.
@@ -110,12 +120,49 @@ pub struct Session {
     pub read_only: bool,
 }
 
+/// One workspace a delegation names, with the machine and the GitHub
+/// repository it had at approval (ADR-0049 decision 6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Lent {
+    pub name: String,
+    pub machine: String,
+    pub repo: String,
+}
+
+/// What one hub account may do on Chat threads (ADR-0049 decision 4). The
+/// uid on the socket is the proof, so the row holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Delegation {
+    pub account: String,
+    pub uid: u32,
+    /// The passkey that approved it. Removing that passkey revokes it.
+    pub passkey: String,
+    pub made: u64,
+    pub ends: u64,
+    pub mode: PermissionMode,
+    #[serde(default, rename = "workspace")]
+    pub workspaces: Vec<Lent>,
+}
+
+/// What the Delegations sheet shows, sent at the start of the approval and
+/// again at its finish (ADR-0049 decision 3).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Terms {
+    pub account: String,
+    pub workspaces: Vec<String>,
+    pub days: u64,
+    pub mode: PermissionMode,
+}
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Saved {
     #[serde(default, rename = "passkey")]
     passkeys: Vec<Enrolled>,
     #[serde(default, rename = "session")]
     sessions: Vec<Session>,
+    #[serde(default, rename = "delegation", skip_serializing_if = "Vec::is_empty")]
+    delegations: Vec<Delegation>,
 }
 
 /// One open code.
@@ -199,6 +246,15 @@ enum Ceremony {
     },
     SignIn {
         device: Option<String>,
+        relying: String,
+        state: PasskeyAuthentication,
+    },
+    /// `webauthn-rs` keeps no data of ours in its state, so the terms sit
+    /// beside it, under the same [`CEREMONY_LIFE`].
+    Delegate {
+        terms: Terms,
+        uid: u32,
+        lent: Vec<Lent>,
         relying: String,
         state: PasskeyAuthentication,
     },
@@ -516,17 +572,86 @@ impl Passkeys {
         self.revoke_where(|s| s.id != keep)
     }
 
-    /// Removes passkey `name` and every session it made (decision 9).
-    pub fn remove(&self, name: &str) -> Result<bool, Error> {
+    /// Removes passkey `name`, every session it made (decision 9) and every
+    /// delegation it approved (ADR-0049 decision 13). It answers those
+    /// delegations' accounts, or `None` when there is no such passkey.
+    pub fn remove(&self, name: &str) -> Result<Option<Vec<String>>, Error> {
         let mut state = self.lock();
         let before = state.saved.passkeys.len();
         state.saved.passkeys.retain(|key| key.name != name);
         if state.saved.passkeys.len() == before {
-            return Ok(false);
+            return Ok(None);
         }
         end_where(&mut state, |s| s.passkey == name);
+        let (revoked, kept) = std::mem::take(&mut state.saved.delegations)
+            .into_iter()
+            .partition(|delegation| delegation.passkey == name);
+        state.saved.delegations = kept;
         self.save(&state)?;
-        Ok(true)
+        Ok(Some(
+            revoked
+                .into_iter()
+                .map(|delegation: Delegation| delegation.account)
+                .collect(),
+        ))
+    }
+
+    /// The live delegation of the account `account` whose uid is `uid`
+    /// (ADR-0049 decision 2). Both must match the row, so a uid that now
+    /// names another account holds nothing.
+    pub fn delegation(&self, account: &str, uid: u32) -> Option<Delegation> {
+        self.delegation_at(account, uid, now())
+    }
+
+    fn delegation_at(&self, account: &str, uid: u32, now: u64) -> Option<Delegation> {
+        self.lock()
+            .saved
+            .delegations
+            .iter()
+            .find(|row| row.account == account && row.uid == uid && row.ends > now)
+            .cloned()
+    }
+
+    /// Every delegation that has not ended.
+    pub fn delegations(&self) -> Vec<Delegation> {
+        let now = now();
+        let state = self.lock();
+        let live = state.saved.delegations.iter().filter(|row| row.ends > now);
+        live.cloned().collect()
+    }
+
+    /// Drops the delegation of `account`, and answers it.
+    pub fn revoke_delegation(&self, account: &str) -> Result<Option<Delegation>, Error> {
+        let mut state = self.lock();
+        let Some(found) = state
+            .saved
+            .delegations
+            .iter()
+            .position(|row| row.account == account)
+        else {
+            return Ok(None);
+        };
+        let revoked = state.saved.delegations.remove(found);
+        self.save(&state)?;
+        Ok(Some(revoked))
+    }
+
+    /// Drops each delegation that ended by date, and answers them. A row
+    /// leaves the file here and nowhere else, so each end is found once.
+    pub fn end_delegations(&self) -> Result<Vec<Delegation>, Error> {
+        self.end_delegations_at(now())
+    }
+
+    fn end_delegations_at(&self, now: u64) -> Result<Vec<Delegation>, Error> {
+        let mut state = self.lock();
+        let (ended, live): (Vec<_>, Vec<_>) = std::mem::take(&mut state.saved.delegations)
+            .into_iter()
+            .partition(|row| row.ends <= now);
+        state.saved.delegations = live;
+        if !ended.is_empty() {
+            self.save(&state)?;
+        }
+        Ok(ended)
     }
 
     /// A read-only session named `device` (the 2026-11-24 note on decisions 4
@@ -708,6 +833,107 @@ impl Passkeys {
         Ok(signed)
     }
 
+    /// The first half of an approval (ADR-0049 decision 3): a passkey prompt
+    /// whose ceremony holds what the sheet showed. `lent` is each workspace of
+    /// `terms` with the machine and the repository it has now.
+    pub fn delegate_start(
+        &self,
+        relying: &Relying,
+        terms: Terms,
+        uid: u32,
+        lent: Vec<Lent>,
+        node: &str,
+    ) -> Result<(String, RequestChallengeResponse), Error> {
+        let now = now();
+        let mut state = self.lock();
+        let keys: Vec<Passkey> = state.saved.passkeys.iter().map(|k| k.key.clone()).collect();
+        if keys.is_empty() {
+            return Err(Error::Unknown);
+        }
+        let (challenge, authentication) = relying
+            .webauthn
+            .start_passkey_authentication(&keys)
+            .map_err(Error::Webauthn)?;
+        let id = ceremony(
+            &mut state,
+            now,
+            node,
+            Ceremony::Delegate {
+                terms,
+                uid,
+                lent,
+                relying: relying.id.clone(),
+                state: authentication,
+            },
+        )?;
+        Ok((id, challenge))
+    }
+
+    /// The second half: `sent` must be the terms the ceremony holds, and the
+    /// assertion must verify the person. The row replaces the account's old
+    /// one, because an account holds one delegation (decision 1).
+    pub fn delegate_finish(
+        &self,
+        relying: &Relying,
+        id: &str,
+        credential: &PublicKeyCredential,
+        sent: &Terms,
+    ) -> Result<Delegation, Error> {
+        let now = now();
+        let mut state = self.lock();
+        let Some((
+            _,
+            Ceremony::Delegate {
+                terms,
+                uid,
+                lent,
+                relying: made_for,
+                state: authentication,
+            },
+        )) = take_ceremony(&mut state, id, now)
+        else {
+            return Err(Error::NoCeremony);
+        };
+        if made_for != relying.id {
+            return Err(Error::NoCeremony);
+        }
+        if terms != *sent {
+            return Err(Error::OtherFields);
+        }
+        let result = relying
+            .webauthn
+            .finish_passkey_authentication(credential, &authentication)
+            .map_err(Error::Webauthn)?;
+        // `webauthn-rs` asks for verification on every passkey prompt. This
+        // check keeps the rule here if that default changes.
+        if !result.user_verified() {
+            return Err(Error::Unverified);
+        }
+        let enrolled = state
+            .saved
+            .passkeys
+            .iter_mut()
+            .find(|key| key.key.cred_id() == result.cred_id())
+            .ok_or(Error::Unknown)?;
+        enrolled.key.update_credential(&result);
+        let made = Delegation {
+            account: terms.account,
+            uid,
+            passkey: enrolled.name.clone(),
+            made: now,
+            ends: now + terms.days * DAY,
+            mode: terms.mode,
+            workspaces: lent,
+        };
+        state
+            .saved
+            .delegations
+            .retain(|row| row.account != made.account);
+        state.saved.delegations.push(made.clone());
+        self.save(&state)?;
+        Ok(made)
+    }
+
     fn save(&self, state: &Held) -> Result<(), Error> {
         let Some(file) = &self.0.file else {
             return Ok(());
@@ -816,7 +1042,7 @@ fn device_name(name: &str) -> Result<String, Error> {
 }
 
 /// SHA-256 in hex.
-fn hash(token: &str) -> String {
+pub(crate) fn hash(token: &str) -> String {
     Sha256::digest(token.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -866,7 +1092,7 @@ fn code() -> String {
     code
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
@@ -960,10 +1186,14 @@ impl<I: Inventory> Signing<I> {
     }
 }
 
-fn refused(error: Error) -> Refused {
+pub(crate) fn refused(error: Error) -> Refused {
     let status = match &error {
         Error::WrongCode | Error::Unknown => StatusCode::UNAUTHORIZED,
-        Error::NoCeremony | Error::BadName | Error::Webauthn(_) => StatusCode::BAD_REQUEST,
+        Error::NoCeremony
+        | Error::BadName
+        | Error::Webauthn(_)
+        | Error::OtherFields
+        | Error::Unverified => StatusCode::BAD_REQUEST,
         Error::Taken(_) => StatusCode::CONFLICT,
         Error::TooMany => StatusCode::TOO_MANY_REQUESTS,
         Error::Relying(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -1144,6 +1374,7 @@ async fn owner<I: Inventory>(
         Who::Owner(_, session) => Ok(session),
         Who::Reader(_) => Err(Refused::ReadOnly),
         Who::Agent { .. } => Err(Refused::AgentScope),
+        Who::Delegate { .. } => Err(Refused::DelegateScope),
     }
 }
 
@@ -1176,10 +1407,13 @@ async fn removed<I: Inventory + Clone + Send + Sync + 'static>(
     Route(name): Route<String>,
 ) -> Result<Response, Refused> {
     let this = owner(&state, &from, &headers).await?;
-    if !state.passkeys().remove(&name).map_err(refused)? {
+    let Some(delegates) = state.passkeys().remove(&name).map_err(refused)? else {
         return Err(not_found(format!("no passkey is named {name}")));
+    };
+    tracing::info!("removed the passkey {name}, its sessions and its delegations");
+    for account in delegates {
+        crate::delegation::revoked(&state.fleet, &account).await;
     }
-    tracing::info!("removed the passkey {name} and its sessions");
     let mine = this.is_some_and(|session| session.passkey == name);
     Ok(gone(mine))
 }
@@ -1501,7 +1735,7 @@ pub(crate) mod tests {
         let (_, token, session) = enrolled(&passkeys, "iPhone");
         let ended = passkeys.ended(&session.id);
 
-        assert!(passkeys.remove("iPhone").expect("in memory"));
+        assert!(passkeys.remove("iPhone").expect("in memory").is_some());
 
         assert!(passkeys.session(&token).is_none());
         assert!(*ended.borrow());
@@ -1626,7 +1860,7 @@ pub(crate) mod tests {
             .expect("a usable name");
         let (hubs, _) = passkeys.read_only("hub", None).expect("a usable name");
 
-        assert!(passkeys.remove("iPhone").expect("in memory"));
+        assert!(passkeys.remove("iPhone").expect("in memory").is_some());
 
         assert!(passkeys.session(&mine).is_none());
         assert!(
@@ -1634,7 +1868,7 @@ pub(crate) mod tests {
             "the socket made this one"
         );
         assert!(
-            !passkeys.remove("").expect("in memory"),
+            passkeys.remove("").expect("in memory").is_none(),
             "no passkey is named so"
         );
     }
@@ -1664,6 +1898,255 @@ pub(crate) mod tests {
         let session = Passkeys::open(file).session(&token).expect("it loads");
 
         assert!(!session.read_only);
+    }
+
+    /// An account of this machine that is not the daemon's and is in no
+    /// `yantra` group, for a test that needs a real peer uid.
+    pub(crate) fn nobody() -> (String, u32) {
+        let user = nix::unistd::User::from_name("nobody")
+            .ok()
+            .flatten()
+            .expect("this machine has the account nobody");
+        (user.name, user.uid.as_raw())
+    }
+
+    pub(crate) fn terms(account: &str, workspaces: &[&str]) -> Terms {
+        Terms {
+            account: account.to_owned(),
+            workspaces: workspaces.iter().map(|name| (*name).to_owned()).collect(),
+            days: 7,
+            mode: PermissionMode::AutoAcceptEdits,
+        }
+    }
+
+    pub(crate) fn lent(names: &[&str]) -> Vec<Lent> {
+        names
+            .iter()
+            .map(|name| Lent {
+                name: (*name).to_owned(),
+                machine: "g14".to_owned(),
+                repo: format!("owner/{name}"),
+            })
+            .collect()
+    }
+
+    /// Approves `terms` for `uid` with `soft`, as the Delegations sheet does.
+    pub(crate) fn delegated(
+        passkeys: &Passkeys,
+        soft: &mut SoftPasskey,
+        terms: &Terms,
+        uid: u32,
+    ) -> Delegation {
+        let relying = passkeys.relying(origin().as_str()).expect("a usable name");
+        let names: Vec<&str> = terms.workspaces.iter().map(String::as_str).collect();
+        let (id, challenge) = passkeys
+            .delegate_start(&relying, terms.clone(), uid, lent(&names), NODE)
+            .expect("a passkey is enrolled");
+        let answer = soft
+            .do_authentication(origin(), challenge)
+            .expect("the soft authenticator signs");
+        passkeys
+            .delegate_finish(&relying, &id, &answer, terms)
+            .expect("the assertion verifies")
+    }
+
+    #[test]
+    fn an_approval_makes_a_row_that_names_the_passkey_and_ends_in_seven_days() {
+        let passkeys = Passkeys::memory();
+        let (mut soft, ..) = enrolled(&passkeys, "iPhone");
+
+        let made = delegated(&passkeys, &mut soft, &terms("biswa", &["web"]), 1000);
+
+        assert_eq!(
+            (made.account.as_str(), made.uid, made.passkey.as_str()),
+            ("biswa", 1000, "iPhone")
+        );
+        assert_eq!(made.ends - made.made, 7 * DAY);
+        assert_eq!(made.workspaces, lent(&["web"]));
+        assert_eq!(passkeys.delegation("biswa", 1000), Some(made.clone()));
+        assert_eq!(passkeys.delegations(), vec![made]);
+        assert!(passkeys.delegation("biswa", 1001).is_none(), "another uid");
+        assert!(
+            passkeys.delegation("karigar", 1000).is_none(),
+            "the uid names another account now"
+        );
+    }
+
+    /// ADR-0049's first *Not verified* item: the ceremony holds the terms, so
+    /// an assertion made for one account approves no other.
+    #[test]
+    fn an_assertion_for_other_fields_makes_no_delegation() {
+        let passkeys = Passkeys::memory();
+        let (mut soft, ..) = enrolled(&passkeys, "iPhone");
+        let relying = passkeys.relying(origin().as_str()).expect("a usable name");
+        let shown = terms("biswa", &["web"]);
+
+        for sent in [
+            terms("karigar", &["web"]),
+            terms("biswa", &["web", "infra"]),
+            Terms {
+                days: 30,
+                ..shown.clone()
+            },
+            Terms {
+                mode: PermissionMode::FullAccess,
+                ..shown.clone()
+            },
+        ] {
+            let (id, challenge) = passkeys
+                .delegate_start(&relying, shown.clone(), 1000, lent(&["web"]), NODE)
+                .expect("a passkey is enrolled");
+            let answer = soft.do_authentication(origin(), challenge).expect("signs");
+
+            let refused = passkeys.delegate_finish(&relying, &id, &answer, &sent);
+
+            assert!(matches!(refused, Err(Error::OtherFields)), "{sent:?}");
+            assert!(
+                matches!(
+                    passkeys.delegate_finish(&relying, &id, &answer, &shown),
+                    Err(Error::NoCeremony)
+                ),
+                "a refused ceremony is spent"
+            );
+        }
+        assert!(passkeys.delegations().is_empty());
+    }
+
+    #[test]
+    fn a_sign_in_assertion_approves_no_delegation() {
+        let passkeys = Passkeys::memory();
+        let (mut soft, ..) = enrolled(&passkeys, "iPhone");
+        let relying = passkeys.relying(origin().as_str()).expect("a usable name");
+        let (id, challenge) = passkeys
+            .sign_in_start(&relying, None, NODE)
+            .expect("enrolled");
+        let answer = soft.do_authentication(origin(), challenge).expect("signs");
+
+        let refused = passkeys.delegate_finish(&relying, &id, &answer, &terms("biswa", &["web"]));
+
+        assert!(matches!(refused, Err(Error::NoCeremony)));
+    }
+
+    #[test]
+    fn a_new_approval_replaces_the_accounts_row() {
+        let passkeys = Passkeys::memory();
+        let (mut soft, ..) = enrolled(&passkeys, "iPhone");
+        delegated(&passkeys, &mut soft, &terms("biswa", &["web"]), 1000);
+
+        let second = delegated(&passkeys, &mut soft, &terms("biswa", &["infra"]), 1000);
+
+        assert_eq!(passkeys.delegations(), vec![second]);
+    }
+
+    #[test]
+    fn a_delegation_ends_by_date_and_the_sweep_finds_it_once() {
+        let passkeys = Passkeys::memory();
+        let (mut soft, ..) = enrolled(&passkeys, "iPhone");
+        let made = delegated(&passkeys, &mut soft, &terms("biswa", &["web"]), 1000);
+
+        assert!(
+            passkeys
+                .delegation_at("biswa", 1000, made.ends - 1)
+                .is_some()
+        );
+        assert!(passkeys.delegation_at("biswa", 1000, made.ends).is_none());
+        assert!(
+            passkeys
+                .end_delegations_at(made.ends - 1)
+                .expect("in memory")
+                .is_empty()
+        );
+        assert_eq!(
+            passkeys.end_delegations_at(made.ends).expect("in memory"),
+            vec![made]
+        );
+        assert!(
+            passkeys
+                .end_delegations_at(u64::MAX)
+                .expect("in memory")
+                .is_empty(),
+            "the row left the file, so a restart finds no end again"
+        );
+    }
+
+    #[test]
+    fn a_revoke_drops_the_row_and_says_which() {
+        let passkeys = Passkeys::memory();
+        let (mut soft, ..) = enrolled(&passkeys, "iPhone");
+        let made = delegated(&passkeys, &mut soft, &terms("biswa", &["web"]), 1000);
+
+        assert_eq!(
+            passkeys.revoke_delegation("biswa").expect("in memory"),
+            Some(made)
+        );
+        assert!(passkeys.delegation("biswa", 1000).is_none());
+        assert_eq!(
+            passkeys.revoke_delegation("biswa").expect("in memory"),
+            None
+        );
+    }
+
+    #[test]
+    fn removing_a_passkey_revokes_the_delegations_it_approved() {
+        let passkeys = Passkeys::memory();
+        let (mut phone, ..) = enrolled(&passkeys, "iPhone");
+        let (mut mac, ..) = enrolled(&passkeys, "Mac");
+        delegated(&passkeys, &mut phone, &terms("biswa", &["web"]), 1000);
+        let kept = delegated(&passkeys, &mut mac, &terms("karigar", &["web"]), 1001);
+
+        let revoked = passkeys.remove("iPhone").expect("in memory");
+
+        assert_eq!(revoked, Some(vec!["biswa".to_owned()]));
+        assert_eq!(passkeys.delegations(), vec![kept]);
+    }
+
+    #[test]
+    fn a_delegation_row_is_in_the_0600_file_with_no_secret_and_survives_a_restart() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let file = scratch("delegation");
+        let passkeys = Passkeys::open(file.clone());
+        let (mut soft, token, _) = enrolled(&passkeys, "iPhone");
+        let made = delegated(&passkeys, &mut soft, &terms("biswa", &["web"]), 1000);
+
+        let text = std::fs::read_to_string(&file).expect("written");
+        let mode = std::fs::metadata(&file)
+            .expect("there")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        for line in [
+            "[[delegation]]",
+            "account = \"biswa\"",
+            "uid = 1000",
+            "passkey = \"iPhone\"",
+            "mode = \"auto-accept-edits\"",
+            "[[delegation.workspace]]",
+            "name = \"web\"",
+            "machine = \"g14\"",
+            "repo = \"owner/web\"",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        assert!(!text.contains(&token), "{text}");
+        let row = text.split("[[delegation]]").nth(1).expect("the row");
+        assert!(!row.contains("hash") && !row.contains("token"), "{row}");
+
+        assert_eq!(Passkeys::open(file).delegations(), vec![made]);
+    }
+
+    #[test]
+    fn a_file_with_no_delegation_loads() {
+        let file = scratch("no-delegation");
+        let passkeys = Passkeys::open(file.clone());
+        let (_, token, _) = enrolled(&passkeys, "iPhone");
+        let text = std::fs::read_to_string(&file).expect("written");
+        assert!(!text.contains("delegation"), "{text}");
+
+        let again = Passkeys::open(file);
+
+        assert!(again.session(&token).is_some());
+        assert!(again.delegations().is_empty());
     }
 
     #[test]

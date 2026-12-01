@@ -25,6 +25,7 @@ export type Scenario =
   | 'removefails'
   | 'rooms'
   | 'guests'
+  | 'delegations'
   | 'composer'
   | 'background'
   | 'longrepo'

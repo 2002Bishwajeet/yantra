@@ -55,9 +55,10 @@ const MIGRATIONS: &[&str] = &[
         created INTEGER NOT NULL,
         PRIMARY KEY (machine, path)
     ) STRICT",
+    "ALTER TABLE threads ADD COLUMN opened_by TEXT",
 ];
 
-const COLUMNS: &str = "workspace, id, machine, branch, worktree, harness, session, title, status, created, active, seen, repo";
+const COLUMNS: &str = "workspace, id, machine, branch, worktree, harness, session, title, status, created, active, seen, repo, opened_by";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -127,6 +128,10 @@ pub struct Row {
     /// The GitHub repository the thread's PR verbs may write, `owner/repo`.
     /// Only [`Store::bind`] writes it (Y-782).
     pub repo: Option<String>,
+    /// The hub account whose delegation opened the thread (ADR-0049 decision
+    /// 7). `None` is a thread the owner opened. Only [`Store::put_opener`]
+    /// writes it.
+    pub opened_by: Option<String>,
 }
 
 /// One device's Web Push subscription, as its browser gave it (ADR-0047
@@ -167,6 +172,7 @@ fn row(at: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         active: at.get(10)?,
         seen: at.get(11)?,
         repo: at.get(12)?,
+        opened_by: at.get(13)?,
     })
 }
 
@@ -561,6 +567,52 @@ impl Store {
         .await
     }
 
+    /// Records that `account`'s delegation opened thread `id`, on a row that
+    /// names no account yet (ADR-0049 decision 7). The first write wins, as
+    /// [`Self::bind`]'s does.
+    pub async fn put_opener(
+        &self,
+        workspace: &str,
+        id: &str,
+        machine: &str,
+        branch: &str,
+        worktree: &str,
+        account: &str,
+    ) -> Result<(), Error> {
+        let values = (
+            workspace.to_owned(),
+            id.to_owned(),
+            machine.to_owned(),
+            branch.to_owned(),
+            worktree.to_owned(),
+            account.to_owned(),
+        );
+        self.call(move |db| {
+            db.execute(
+                "INSERT INTO threads (workspace, id, machine, branch, worktree, opened_by, created, active)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                 ON CONFLICT (workspace, id) DO UPDATE SET opened_by = excluded.opened_by
+                 WHERE threads.opened_by IS NULL",
+                params![values.0, values.1, values.2, values.3, values.4, values.5, now()],
+            )
+            .map(drop)
+        })
+        .await
+    }
+
+    /// Every thread that `account`'s delegation opened, the newest first.
+    pub async fn opened_by(&self, account: &str) -> Result<Vec<Row>, Error> {
+        let account = account.to_owned();
+        self.call(move |db| {
+            db.prepare(&format!(
+                "SELECT {COLUMNS} FROM threads WHERE opened_by = ?1 ORDER BY created DESC, id"
+            ))?
+            .query_map(params![account], row)?
+            .collect()
+        })
+        .await
+    }
+
     /// Records that Yantra cloned `repo` into `path` on `machine` (ADR-0045,
     /// 2026-11-23 note). A later clone of the path replaces the record.
     pub async fn put_clone(&self, machine: &str, path: &str, repo: &str) -> Result<(), Error> {
@@ -651,6 +703,7 @@ pub(crate) mod tests {
             active: 1,
             seen: Some(1),
             repo: None,
+            opened_by: None,
         }
     }
 
@@ -849,6 +902,92 @@ pub(crate) mod tests {
             (Some("kept"), None)
         );
         assert_eq!(store.cloned("m", "~/src/r").await.expect("a read"), None);
+    }
+
+    /// ADR-0049: a file from before the account column opens, and its rows
+    /// are the owner's.
+    #[tokio::test]
+    async fn a_version_3_file_migrates_and_its_rows_name_no_account() {
+        let (store, path) = scratch();
+        drop(store);
+        std::fs::remove_file(&path).expect("the file goes");
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        let old = Connection::open(&path).expect("a version 3 file");
+        for migration in &MIGRATIONS[..3] {
+            old.execute_batch(migration).expect("a shipped schema");
+        }
+        old.pragma_update(None, "user_version", 3)
+            .expect("version 3");
+        old.execute(
+            "INSERT INTO threads (workspace, id, machine, title, repo, created, active)
+             VALUES ('web', 'a', 'm', 'kept', 'o/r', 1, 1)",
+            [],
+        )
+        .expect("an old row");
+        drop(old);
+
+        let store = open(&path).expect("the migration runs");
+
+        let rows = store.list("web").await.expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].repo.as_deref(), rows[0].opened_by.as_deref()),
+            (Some("o/r"), None)
+        );
+        assert!(store.opened_by("biswa").await.expect("a read").is_empty());
+    }
+
+    /// ADR-0049 decision 7: a thread row names the account that opened it,
+    /// and the first account stays.
+    #[tokio::test]
+    async fn a_row_keeps_the_first_account_that_opened_it() {
+        let (store, _) = scratch();
+        let (a, b) = (place("a"), place("b"));
+        // As `bind` leaves a thread just made: a row with no account.
+        store
+            .bind("web", "a", "m", &a.branch, &a.worktree, "o/r")
+            .await
+            .expect("bound");
+        store
+            .adopt(vec![live("owner", None, None)])
+            .await
+            .expect("adopted");
+
+        let put = |id: &'static str, at: &Place, account: &'static str| {
+            let (branch, worktree) = (at.branch.clone(), at.worktree.clone());
+            let store = store.clone();
+            async move {
+                store
+                    .put_opener("web", id, "m", &branch, &worktree, account)
+                    .await
+                    .expect("kept")
+            }
+        };
+        put("a", &a, "biswa").await;
+        put("a", &a, "karigar").await;
+        put("b", &b, "biswa").await;
+
+        let get =
+            async |id: &'static str| store.get("web", id).await.expect("a read").expect("a row");
+        assert_eq!(get("a").await.opened_by.as_deref(), Some("biswa"));
+        assert_eq!(
+            get("a").await.repo.as_deref(),
+            Some("o/r"),
+            "the binding stays"
+        );
+        assert_eq!(get("b").await.opened_by.as_deref(), Some("biswa"));
+        assert_eq!(get("owner").await.opened_by, None);
+        let mine: Vec<String> = store
+            .opened_by("biswa")
+            .await
+            .expect("a read")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(mine.len(), 2);
+        assert!(mine.contains(&"a".to_owned()) && mine.contains(&"b".to_owned()));
+        assert!(store.opened_by("karigar").await.expect("a read").is_empty());
     }
 
     /// Y-782: the first binding wins, for a row that was there and for one that was not.

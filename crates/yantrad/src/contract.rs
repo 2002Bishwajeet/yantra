@@ -73,6 +73,8 @@ import type {
   Cloning,
   Commands,
   Connection,
+  DelegationTerms,
+  Delegations,
   Device,
   Event,
   Guest,
@@ -232,6 +234,7 @@ async fn answers() -> Vec<(&'static str, &'static str, Value)> {
     out.extend(crate::api::answers());
     out.extend(crate::carry::answers());
     out.extend(crate::guest::answers());
+    out.extend(crate::delegation::answers());
     out.extend(crate::write::answers());
     out.extend(crate::placement::answers());
     out.extend(crate::push::answers());
