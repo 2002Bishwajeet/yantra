@@ -398,8 +398,8 @@ once the moved-tag problem bites.
 >    amendment above stand.
 > 4. **The mirror credential lives in the GitHub environment `release` only.** It is an R2 write
 >    token for that one bucket. It never goes on the box or on any machine, which keeps
->    [CLAUDE.md §B4](../../CLAUDE.md) whole: it is a fourth place a secret lives, in CI, and not a
->    fifth credential in `/etc/yantra/daemon.env`. The updater reads the bucket without a
+>    [CLAUDE.md §B4](../../CLAUDE.md) whole: the token is a CI secret, and it is not a fourth
+>    credential in `/etc/yantra/daemon.env`. The updater reads the bucket without a
 >    credential, through a public URL.
 >
 > **What changed upstream of the reasoning:** the decision to fetch from GitHub assumed GitHub's
