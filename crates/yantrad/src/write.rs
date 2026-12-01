@@ -2623,6 +2623,7 @@ fn row_of(
         active: now,
         seen: Some(now),
         repo: None,
+        opened_by: None,
     }
 }
 
@@ -4394,6 +4395,7 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                             active: SEEN,
                             seen: Some(SEEN),
                             repo: None,
+                            opened_by: None,
                         },
                         None,
                     )
@@ -4439,6 +4441,7 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                         active: SEEN,
                         seen: Some(SEEN),
                         repo: None,
+                        opened_by: None,
                     },
                     &crate::chat::Registry::default(),
                 )
@@ -4470,6 +4473,7 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                 active: SEEN,
                 seen: Some(SEEN),
                 repo: None,
+                opened_by: None,
             })]),
         ),
         (
