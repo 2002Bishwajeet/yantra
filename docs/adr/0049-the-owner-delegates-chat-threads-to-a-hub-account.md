@@ -1,14 +1,14 @@
 # ADR-0049 — The owner delegates Chat threads to a hub account
 
 - **Date:** 2026-12-01
-- **Status:** Proposed 2026-12-01 ([Y-848](../../tracker.md), #927). The owner chose a delegation
-  grant on 2026-12-01. The owner has not accepted this text.
+- **Status:** Accepted 2026-12-01 by the owner ([Y-848](../../tracker.md), PR #934). The owner chose
+  a delegation grant on 2026-12-01 (#927) and accepted this text the same day.
 - **Amends:** [ADR-0042](0042-the-proxy-hop-is-proved-by-the-kernel.md) decision 3 (another account
   on the socket may do more than join). [ADR-0044](0044-a-write-needs-the-owners-passkey.md)
   decisions 7 and 9 (the passkey file gains a row, and the owner lists and revokes it) and its first
   *Not decided here* item (one route asks for a fresh passkey tap).
   [ADR-0045](0045-the-hub-keeps-a-thread-store.md) (a thread row names the account that opened it).
-  Each gets a dated note when the owner accepts this ADR.
+  Each has a dated note.
 - **Unchanged:** ADR-0042 decisions 4 and 5, so a request from the hub's own address is still
   refused. ADR-0044's gate for every other caller.
   [ADR-0040](0040-an-agent-caller-is-scoped-and-the-owner-approves-each-task.md), whole. The three
@@ -208,8 +208,8 @@ The owner sees that work in the Chat tab, and can steer it and stop it from the 
 taps once for each delegation and not for each task.
 
 **No new credential and no new file.** The uid is the proof. `passkeys.toml` gains rows that hold
-no secret. On acceptance, CLAUDE.md §B1's sentence about that file gains the words *and delegation
-rows*. §B4 does not change.
+no secret. CLAUDE.md §B1's sentence about that file gains the words *and delegation rows*. §B4
+does not change.
 
 **Cost: the grant goes to an account, not to a program.** Every process of that account holds it:
 each Claude Code session, each script, and each agent that follows a prompt injection. The daemon

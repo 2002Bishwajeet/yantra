@@ -227,3 +227,14 @@ Accessed 2026-11-08.
 > predicate. No account is named by default. The cost is the one decision 3 already accepts for
 > root: any process that runs as that account can name a caller. Caddy then proxies to
 > `unix//run/yantra/yantrad.sock`.
+
+> **Decision 3 amended 2026-12-01 ([Y-848](../../tracker.md), owner): another account on the socket
+> may hold a delegation.** Decision 3 says that any other uid may only join itself. Since
+> [ADR-0049](0049-the-owner-delegates-chat-threads-to-a-hub-account.md), an account that a live
+> delegation names may also start, steer and stop its own Chat threads in the workspaces that the
+> delegation lists. The uid is still the proof, and every other route still refuses that account.
+> Decisions 4 and 5 do not change: a request from this node's own address on TCP is refused.
+>
+> **What changed upstream of the reasoning:** this ADR had no case for an account that the owner
+> trusts with a part of the owner's rights. An agent in the hub's login account could not start
+> work through Yantra (#927), so it worked outside Yantra, where the owner could not see it.
