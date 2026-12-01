@@ -24,6 +24,8 @@
 #                                       `/` also opens the first Needs-you row and shoots the page it leads to (Y-754)
 #                                       a walk that started the agent's workspace also shoots its page, light and dark,
 #                                       for the Stop in the session header (Y-755)
+#                                       a branch that changes the attach command starts that workspace too, and its
+#                                       terminal is shot: the pane of a real Claude Code (Y-855)
 #                                       and the first workspace's screen, its More menu open, and on the phone the
 #                                       measured top of the conversation (Y-757)
 #                                       /machines also shoots the page of each machine whose card lists a failing check (Y-740)
@@ -49,13 +51,18 @@ walk_tmux() { echo "PATH=/opt/homebrew/bin:/usr/local/bin:\$PATH tmux -L yantra 
 
 kinds() {
   grep -qE '^web/(src/|index\.html$)' <<<"$1" && echo web
-  grep -qE '^crates/yantra-core/src/(keep|claude|chat|tmux|remote|probe)|^crates/yantrad/src/chat\.rs$' <<<"$1" && echo machine
+  grep -qE '^crates/yantra-core/src/(keep|claude|chat|tmux|remote|probe|attach|pty)|^crates/yantrad/src/chat\.rs$' <<<"$1" && echo machine
   true
 }
 
 # Y-770, Y-757: a branch that changes the session screen is walked on a live session and on a workspace.
 session_changed() {
   git -C "$1" diff --name-only origin/main...HEAD | grep -qE '^web/src/screens/session(-terminal)?/'
+}
+
+# Y-855: a branch that changes the attach command is walked on the terminal of a real Claude Code session.
+terminal_changed() {
+  git -C "$1" diff --name-only origin/main...HEAD | grep -qE '^crates/yantra-core/src/(attach|pty)\.rs$'
 }
 
 case $cmd in
@@ -127,7 +134,7 @@ print(next((p["TailscaleIPs"][0] for p in (s.get("Peer") or {}).values()
   fi
   # Y-755: Fleet draws Stop only beside a running agent, and the dashboard draws Kill only on a session that no
   # workspace claims. This is the workspace file; the walk starts its agent below, when the daemon answers.
-  if grep -qE '^web/src/screens/(fleet|dashboard)/' <<<"$changed"; then
+  if grep -qE '^web/src/screens/(fleet|dashboard)/' <<<"$changed" || terminal_changed "$wt"; then
     # A session that an interrupted walk left makes Start attach, and then no agent runs in it.
     if ssh -o BatchMode=yes -o ConnectTimeout=10 "$mac" "$(walk_tmux) kill-session -t walk-running 2>/dev/null; mkdir -p $walk_repo" 2>/dev/null; then
       mkdir -p "$dir/workspaces"
@@ -225,7 +232,9 @@ if names: print("/w/" + quote(names[0], safe=""))' 2>/dev/null) || work=
   fi
   # Y-755: the session header holds the third Stop, so its page is shot beside Fleet and the dashboard.
   if [ -f "$dir/workspaces/walk-running.toml" ]; then
-    for route in /w/walk-running /w/walk-running@dark; do
+    also=(/w/walk-running /w/walk-running@dark)
+    terminal_changed "$wt" && also+=("/m/${mac#*@}/s/walk-running")
+    for route in "${also[@]}"; do
       case " $* " in *" $route "*) ;; *) set -- "$@" "$route" ;; esac
     done
   fi

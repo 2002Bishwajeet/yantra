@@ -102,8 +102,10 @@ pub async fn ensure_session<E: Exec>(
 /// Shared with the hint [`crate::up`] prints, so what a user copies and what
 /// `attach` runs can never drift apart. `tmux` is [`Tmux::command`].
 pub fn remote_command(tmux: &str, session: &str, term: &str) -> String {
+    // Y-855: an ssh command has no locale, and without `-u` a tmux client draws
+    // `_` for each character outside ASCII.
     format!(
-        "TERM={term} {tmux} attach -t {}",
+        "TERM={term} {tmux} -u attach -t {}",
         tmux::sq(&session_target(session))
     )
 }
@@ -128,7 +130,7 @@ mod tests {
         );
         assert_eq!(
             command,
-            "TERM=xterm-ghostty '/opt/homebrew/bin/tmux' -L yantra -N attach -t '=yantra'"
+            "TERM=xterm-ghostty '/opt/homebrew/bin/tmux' -L yantra -N -u attach -t '=yantra'"
         );
     }
 }
