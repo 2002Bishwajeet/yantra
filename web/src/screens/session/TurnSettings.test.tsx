@@ -42,11 +42,10 @@ describe('TurnSettings', () => {
     expect(screen.getAllByRole('button', { name: /^Turn settings/ })[1].textContent).toBe('Auto · 400K')
   })
 
-  it('sets the warning tone for Full access only', () => {
-    const { rerender } = render(<TurnSettings {...base} />)
-    expect(chip().getAttribute('data-tone')).toBeNull()
-    rerender(<TurnSettings {...base} mode="full-access" />)
-    expect(chip().getAttribute('data-tone')).toBe('warning')
+  it('names Full access in words and draws no warning tone for it', () => {
+    render(<TurnSettings {...base} mode="full-access" />)
+    expect(label()).toBe('Full access')
+    expect(chip().hasAttribute('data-tone')).toBe(false)
   })
 
   it("lists T3 Code's four modes with their descriptions", async () => {

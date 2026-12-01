@@ -106,8 +106,7 @@ test.describe('the session screen, chat first', () => {
     await expect(asking(page)).toHaveCount(0)
     await expect(page.getByRole('status')).toHaveText('Claude finished.')
     await expect(page.getByRole('button', { name: 'Context window 15% used' })).toBeVisible()
-    await page.getByRole('button', { name: /^Worked/ }).click()
-    await page.getByRole('button', { name: /Output/ }).click()
+    await page.getByRole('button', { name: /^Command/ }).click()
     await expect(page.getByText('test result: ok')).toBeVisible()
   })
 
@@ -281,6 +280,15 @@ test.describe('the session screen, chat first', () => {
     await open(page, 'Spend')
     await expect(page.getByText('This session')).toBeVisible()
     await keyboardWalk(page, 12)
+  })
+
+  test('the thread starts at the same edge as the header and the composer', async ({ page, size }) => {
+    test.skip(size === 'phone', 'the phone title sits after the back button in the app bar')
+    await turn(page)
+    const left = async (selector: string) => (await page.locator(selector).first().boundingBox())!.x
+    const thread = await left('.chat__turns')
+    expect(Math.abs(thread - (await left('h1')))).toBeLessThan(2)
+    expect(Math.abs(thread - (await left('.composer-dock')))).toBeLessThan(2)
   })
 
   test('looks like the board', async ({ page, size }) => {

@@ -104,7 +104,7 @@ describe('the timeline', () => {
     expect(reduce(sent, { type: 'reset' }).steering).toEqual([])
   })
 
-  it('marks a message that comes while a turn runs, and never a prompt (Y-858)', () => {
+  it('gives a message that comes while a turn runs the turn it went into, and draws it once (Y-858)', () => {
     const delta = (text: string, itemId: string) =>
       event({ threadId: 't', type: 'content.delta', payload: { streamKind: 'user_text', delta: text, itemId } })
     const turn = event({ threadId: 't', type: 'turn.started' })
@@ -121,7 +121,7 @@ describe('the timeline', () => {
     ])
     expect(read.entries).toEqual([
       { kind: 'message', id: 'user:1:1', who: 'you', text: 'fix it', turn: 0 },
-      { kind: 'message', id: 'user:1:s:u1', who: 'you', text: 'use the new name', turn: 1, inTurn: true },
+      { kind: 'message', id: 'user:1:s:u1', who: 'you', text: 'use the new name', turn: 1 },
       { kind: 'message', id: 'user:1:2', who: 'you', text: 'and the docs', turn: 1 },
     ])
   })

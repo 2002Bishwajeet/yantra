@@ -82,7 +82,7 @@ test.describe('the chat, across views, tabs and reloads', () => {
     const turns = page.getByRole('region', { name: 'Conversation' })
     const message = turns.getByText('use the new name', { exact: true })
     await expect(message).toBeVisible()
-    const call = await turns.locator('.chat__work').last().boundingBox()
+    const call = await turns.locator('.chat__tool-line').last().boundingBox()
     const drawn = await message.boundingBox()
     expect(drawn?.y ?? 0).toBeGreaterThan(call?.y ?? Infinity)
   })
@@ -181,8 +181,7 @@ test.describe('the chat, across views, tabs and reloads', () => {
     await expect(page.getByRole('status')).toHaveText('Claude finished.')
     await expect(asking(page)).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0)
-    await page.getByRole('button', { name: /^Worked/ }).click()
-    await page.getByRole('button', { name: /Output/ }).click()
+    await page.getByRole('button', { name: /^Command/ }).click()
     await expect(page.getByText('test result: ok')).toBeVisible()
   })
 
@@ -472,16 +471,15 @@ test.describe('the composer', () => {
     expect(await row.evaluate((one) => one.scrollWidth <= one.clientWidth)).toBe(true)
   })
 
-  test('sits the last turn against the composer on a desktop', async ({ page, size }) => {
+  test('starts a short thread under the header on a desktop', async ({ page, size }) => {
     test.skip(size !== 'desktop', 'the gap shows on a wide, tall page')
     await page.setViewportSize({ width: 1280, height: 900 })
     await turn(page)
     await page.getByRole('button', { name: 'Approve', exact: true }).click()
     await expect(page.getByRole('status')).toHaveText('Claude finished.')
-    const turns = page.locator('.chat__turns > *').last()
-    const last = (await turns.boundingBox())!
-    const dock = (await page.locator('.composer-dock').boundingBox())!
-    expect(dock.y - (last.y + last.height)).toBeLessThanOrEqual(24)
+    const first = (await page.locator('.chat__turns > *').first().boundingBox())!
+    const turns = (await page.locator('.chat__turns').boundingBox())!
+    expect(first.y - turns.y).toBeLessThanOrEqual(24)
   })
 
   test('rides at the foot of the screen while the page scrolls', async ({ page }) => {

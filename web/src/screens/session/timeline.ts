@@ -19,8 +19,6 @@ export type Message = {
   text: string
   /** The count of `turn.started` folded when the message began; a work log groups by it. */
   turn: number
-  /** The person sent it into the turn that ran (Y-858), so the turn's work log splits at it. */
-  inTurn?: true
 }
 
 export type Tool = {
@@ -153,9 +151,7 @@ function fold(timeline: Timeline, event: ThreadEvent): Timeline {
       return { ...timeline, usage: { used: event.payload.usedTokens, max: event.payload.maxTokens } }
     case 'content.delta': {
       const { streamKind, delta, itemId } = event.payload
-      // A prompt comes before its turn starts. A message that comes while a turn runs went into it.
-      const inTurn = streamKind === 'user_text' && (timeline.turn === 'running' || timeline.turn === 'stopping')
-      return { ...timeline, entries: said(timeline.entries, WHO[streamKind], delta, itemId, timeline.turns, inTurn) }
+      return { ...timeline, entries: said(timeline.entries, WHO[streamKind], delta, itemId, timeline.turns) }
     }
     case 'item.started':
     case 'item.updated':
@@ -208,14 +204,7 @@ function fold(timeline: Timeline, event: ThreadEvent): Timeline {
 
 /** A delta joins the message it names, or the last message when it names
  *  none and the same voice is still speaking. */
-function said(
-  entries: Entry[],
-  who: Message['who'],
-  delta: string,
-  itemId: string | undefined,
-  turn: number,
-  inTurn: boolean,
-): Entry[] {
+function said(entries: Entry[], who: Message['who'], delta: string, itemId: string | undefined, turn: number): Entry[] {
   const last = entries[entries.length - 1]
   const at =
     itemId === undefined
@@ -224,8 +213,7 @@ function said(
         : -1
       : entries.findIndex((one) => one.kind === 'message' && one.id === itemId)
   if (at === -1) {
-    const message: Message = { kind: 'message', id: itemId ?? `said:${entries.length}`, who, text: delta, turn }
-    return [...entries, inTurn ? { ...message, inTurn } : message]
+    return [...entries, { kind: 'message', id: itemId ?? `said:${entries.length}`, who, text: delta, turn }]
   }
   // The daemon makes a prompt (`user:<run>…`) whole and without a cursor, so
   // a reopen may send it again (ADR-0035 decision 8); a second copy repeats it.

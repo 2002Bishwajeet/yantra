@@ -189,7 +189,7 @@ describe('the harness picker', () => {
     const strong = await settled(() => screen.getByText('files'))
     expect(strong.tagName).toBe('STRONG')
     expect(strong.closest('article')?.getAttribute('data-who')).toBe('agent')
-    expect(within(strong.closest('article')!).getByText('opencode')).toBeTruthy()
+    expect(within(strong.closest('article')!).queryByText('opencode')).toBeNull()
     const card = screen.getAllByText('cargo test')[0].closest('article')!
     expect(within(card).getByText('Command')).toBeTruthy()
     expect(screen.getByText('opencode asks to run')).toBeTruthy()
@@ -316,11 +316,11 @@ describe('permission modes', () => {
     expect(label()).toBe('Opus · High')
   })
 
-  it('draws Full access in the warning tone', async () => {
+  it('names Full access in words and draws no warning tone for it', async () => {
     await open()
-    expect(chip().getAttribute('data-tone')).toBeNull()
     await pick('Full access')
-    expect(chip().getAttribute('data-tone')).toBe('warning')
+    expect(chip().querySelector('.composer-control__label')?.textContent).toBe('Full access')
+    expect(chip().hasAttribute('data-tone')).toBe(false)
   })
 
   it('draws the bad frame a daemon sends for a mode it cannot read', async () => {
@@ -630,66 +630,81 @@ describe('the chat', () => {
     expect(document.querySelector('img')).toBeNull()
   })
 
-  describe('the work log', () => {
+  describe('the conversation', () => {
+    it('draws no label, Claude as plain prose and the owner in a bubble that fits', async () => {
+      await open()
+      say(of('turn.started'))
+      say({ threadId: 't', type: 'content.delta', payload: { streamKind: 'user_text', delta: 'run the tests', itemId: 'user:1' } })
+      say({ threadId: 't', type: 'content.delta', payload: { streamKind: 'assistant_text', delta: 'On it.', itemId: 'm:1' } })
+      const talk = await settled(() => {
+        const region = screen.getByRole('region', { name: 'Conversation' })
+        expect(within(region).getByText('On it.')).toBeTruthy()
+        return region
+      })
+      expect(within(talk).queryByText('Claude')).toBeNull()
+      expect(within(talk).queryByText(/^you$/i)).toBeNull()
+      const mine = within(talk).getByText('run the tests')
+      expect(mine.closest('article')?.getAttribute('data-who')).toBe('you')
+      expect(within(talk).getByText('On it.').closest('article')?.getAttribute('data-who')).toBe('agent')
+    })
+  })
+
+  describe('the tool lines', () => {
     const ended = (payload: object) => say({ ...of('turn.completed'), payload })
-    const row = () => screen.getByRole('button', { name: /^(Working|Worked|You stopped)/ })
+    const line = () => screen.getByRole('button', { name: /^Command/ })
 
-    it('keeps the running turn open on its call, then shuts to one row that opens to the call and its output', async () => {
+    it('draws a call in order with the text, shut until the person opens it to the command and its output', async () => {
       await open()
       say(of('turn.started'))
+      say({ threadId: 't', type: 'content.delta', payload: { streamKind: 'assistant_text', delta: 'Running it.', itemId: 'm:1' } })
       say(of('item.started'))
-      const log = await settled(() => screen.getByText('cargo test').closest('article')!)
-      expect(row().getAttribute('aria-expanded')).toBe('true')
-      expect(within(log).getByText('Command')).toBeTruthy()
-      // One call: the row shows the state, so the call does not draw it again.
-      expect(within(log).queryByText('Running')).toBeNull()
+      await settled(() => expect(line()).toBeTruthy())
+      const talk = screen.getByRole('region', { name: 'Conversation' })
+      const order = [...talk.querySelectorAll('.turn, .chat__tool-line')].map((one) => one.className)
+      expect(order).toEqual(['turn', 'chat__tool-line'])
+      expect(line().getAttribute('aria-expanded')).toBe('false')
+      // A running call says so on its line.
+      expect(within(line()).getByText('Running')).toBeTruthy()
 
       say(of('item.completed'))
-      // The call is done while the turn still runs, so the two states differ and the call says so.
-      await settled(() => expect(within(log).getByText('Done')).toBeTruthy())
+      await settled(() => expect(within(line()).queryByText('Running')).toBeNull())
+      expect(within(line()).queryByText('Done')).toBeNull()
+      expect(screen.getByText('test result: ok').closest('[hidden]')).not.toBeNull()
 
-      ended({ state: 'completed', stopReason: 'end_turn', durationMs: 4000 })
-      await settled(() => expect(row().textContent).toContain('Worked for 4s'))
-      expect(row().textContent).toContain('1 call')
-      expect(row().getAttribute('aria-expanded')).toBe('false')
-      expect(screen.getByText('cargo test').closest('[hidden]')).not.toBeNull()
-
-      fireEvent.click(row())
-      expect(row().getAttribute('aria-expanded')).toBe('true')
-      expect(row().getAttribute('aria-controls')).toBe(screen.getByText('cargo test').closest('.chat__work-body')!.id)
-      expect(screen.getByText('cargo test').closest('[hidden]')).toBeNull()
-      fireEvent.click(screen.getByRole('button', { name: /Output/ }))
-      expect(screen.getByText('test result: ok')).toBeTruthy()
+      fireEvent.click(line())
+      expect(line().getAttribute('aria-expanded')).toBe('true')
+      expect(line().getAttribute('aria-controls')).toBe(screen.getByText('test result: ok').closest('.chat__tool-body')!.id)
+      expect(screen.getByText('test result: ok').closest('[hidden]')).toBeNull()
     })
 
-    it('says Worked when the agent gave no duration', async () => {
-      await open()
-      say(of('turn.started'))
-      say(of('item.completed'))
-      ended({ state: 'completed', stopReason: 'end_turn' })
-      await settled(() => expect(row().textContent).toMatch(/^Worked(?! for)/))
-    })
-
-    it('says how long a stopped turn ran, or that it stopped', async () => {
-      await open()
-      say(of('turn.started'))
-      say(of('item.completed'))
-      ended({ state: 'cancelled', stopReason: 'cancelled', durationMs: 7000 })
-      await settled(() => expect(row().textContent).toContain('You stopped after 7s'))
-
-      say(of('turn.started'))
-      say({ ...of('item.completed'), payload: { ...of('item.completed').payload, itemId: 'toolu_2' } })
-      ended({ state: 'cancelled', stopReason: 'cancelled' })
-      await settled(() => expect(screen.getByRole('button', { name: /You stopped this response/ })).toBeTruthy())
-    })
-
-    it('shows a failed call as failed inside the row', async () => {
+    it('shows a failed call as Failed on its line', async () => {
       await open()
       say(of('turn.started'))
       say(of('item.started'))
       say({ ...of('item.completed'), payload: { ...of('item.completed').payload, status: 'failed' } })
-      const log = await settled(() => screen.getByText('cargo test').closest('article')!)
-      expect(within(log).getByText('Failed')).toBeTruthy()
+      await settled(() => expect(within(line()).getByText('Failed')).toBeTruthy())
+    })
+
+    it('ends a stopped turn with a quiet line saying how long it ran, or that it stopped', async () => {
+      await open()
+      say(of('turn.started'))
+      say(of('item.completed'))
+      ended({ state: 'cancelled', stopReason: 'cancelled', durationMs: 7000 })
+      await settled(() => expect(screen.getByText('You stopped after 7s')).toBeTruthy())
+
+      say(of('turn.started'))
+      say({ ...of('item.completed'), payload: { ...of('item.completed').payload, itemId: 'toolu_2' } })
+      ended({ state: 'cancelled', stopReason: 'cancelled' })
+      await settled(() => expect(screen.getByText('You stopped this response')).toBeTruthy())
+    })
+
+    it('says nothing at the end of a turn that completed', async () => {
+      await open()
+      say(of('turn.started'))
+      say(of('item.completed'))
+      ended({ state: 'completed', stopReason: 'end_turn', durationMs: 4000 })
+      await settled(() => expect(screen.getByRole('status').textContent).toBe('Claude finished.'))
+      expect(document.querySelector('.chat__end')).toBeNull()
     })
   })
 
@@ -1700,13 +1715,11 @@ describe('the composer', () => {
     say(call('after'))
     await settled(() => expect(screen.queryByRole('region', { name: 'Sent messages' })).toBeNull())
     const turns = screen.getByRole('region', { name: 'Conversation' })
-    await settled(() => expect(turns.querySelectorAll('.chat__work')).toHaveLength(2))
-    const [above, below] = turns.querySelectorAll('.chat__work')
+    await settled(() => expect(turns.querySelectorAll('.chat__tool-line')).toHaveLength(2))
+    const [above, below] = turns.querySelectorAll('.chat__tool-line')
     const message = within(turns).getByText('use the new name')
     expect(above!.compareDocumentPosition(message) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(message.compareDocumentPosition(below!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(within(above as HTMLElement).getByText('Worked')).toBeTruthy()
-    expect(within(below as HTMLElement).getByText('Working')).toBeTruthy()
     expect(screen.getByRole('status').textContent).toBe('Claude is answering.')
   })
 

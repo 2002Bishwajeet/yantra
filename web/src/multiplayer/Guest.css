@@ -12,7 +12,7 @@
 /* One reading column for the bar, the conversation and the foot. */
 .guest__in {
   box-sizing: border-box;
-  width: min(100%, calc(var(--m3-turn-max) + 32px));
+  width: min(100%, calc(var(--m3-page-max-reading) + 32px));
   margin-inline: auto;
   padding-left: calc(16px + var(--m3-safe-left));
   padding-right: calc(16px + var(--m3-safe-right));
