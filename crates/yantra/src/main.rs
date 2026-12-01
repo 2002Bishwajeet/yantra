@@ -2782,10 +2782,57 @@ fn grant() -> Option<github::Token> {
     token
 }
 
+/// The grant for `chat new --issue` alone (Y-850): the environment first, and
+/// `gh auth token` only when the variable is unset. The token reads one issue
+/// and stays in this process.
+async fn issue_grant() -> Option<github::Token> {
+    if let Some(token) = github::from_env() {
+        return Some(token);
+    }
+    let token = gh_token("gh").await;
+    if token.is_some() {
+        eprintln!(
+            "yantra: {} is not set; reading the issue with the token from `gh auth token`",
+            github::TOKEN
+        );
+    } else {
+        eprintln!("{}", no_issue_grant());
+    }
+    token
+}
+
+/// What `<gh> auth token` printed. No `gh`, a `gh` that is not logged in, an
+/// empty answer and a `gh` that does not answer are each `None`.
+async fn gh_token(gh: impl AsRef<std::ffi::OsStr>) -> Option<github::Token> {
+    let asked = tokio::process::Command::new(gh)
+        .args(["auth", "token"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    // A locked keyring can leave `gh` waiting for a prompt nobody sees.
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), asked)
+        .await
+        .ok()?
+        .ok()?;
+    let value = String::from_utf8(answer.stdout).ok()?;
+    let value = value.trim();
+    (answer.status.success() && !value.is_empty()).then(|| github::Token::new(value.to_owned()))
+}
+
+fn no_issue_grant() -> String {
+    format!(
+        "yantra: no GitHub grant to read the issue with — {token} is not set, \
+         and `gh auth token` gave no token\n\
+         \x20 fix: set {token} to a grant, or run `gh auth login`",
+        token = github::TOKEN
+    )
+}
+
 /// The draft goes to stdout after a blank line, so `| tail -n +5` or a
 /// script can take it alone.
 async fn chat_new(workspace: &str, issue: &github::IssueRef) -> ExitCode {
-    let Some(token) = grant() else {
+    let Some(token) = issue_grant().await else {
         return ExitCode::FAILURE;
     };
     match thread::start(workspace, issue, &Github::default(), &token).await {
@@ -6153,6 +6200,46 @@ mod tests {
             render_merged(&merged),
             "merged https://github.com/o/r/pull/21\nbranch yantra/7-0a1b kept: GitHub answered 403 to the branch delete\n"
         );
+    }
+
+    fn stand_in_gh(label: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!("yantra-gh-{label}-{}", std::process::id()));
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("a script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        path
+    }
+
+    #[tokio::test]
+    async fn gh_token_is_what_gh_printed_without_the_newline() {
+        let gh = stand_in_gh("prints", "echo gho_notarealtoken");
+        assert_eq!(
+            gh_token(&gh).await,
+            Some(github::Token::new("gho_notarealtoken".to_owned()))
+        );
+        let _ = std::fs::remove_file(gh);
+    }
+
+    #[tokio::test]
+    async fn gh_token_is_none_when_gh_gives_no_token() {
+        let refused = stand_in_gh("refused", "echo gho_notarealtoken\nexit 1");
+        assert_eq!(gh_token(&refused).await, None);
+        let silent = stand_in_gh("silent", "exit 0");
+        assert_eq!(gh_token(&silent).await, None);
+        let absent = silent.with_extension("absent");
+        assert_eq!(gh_token(&absent).await, None);
+        for gh in [refused, silent] {
+            let _ = std::fs::remove_file(gh);
+        }
+    }
+
+    #[test]
+    fn the_issue_grant_refusal_names_both_fixes() {
+        let said = no_issue_grant();
+        assert!(said.contains("YANTRA_GITHUB_TOKEN"), "{said}");
+        assert!(said.contains("gh auth token"), "{said}");
+        assert!(said.contains("gh auth login"), "{said}");
     }
 
     #[test]

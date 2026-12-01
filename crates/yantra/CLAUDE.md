@@ -101,7 +101,9 @@ a supervising parent would have to forward `SIGWINCH`, relay signals and reap a 
   and the URL, then the login and the path, and never the token — `Token`'s `Debug` is `<token>` so
   a `{:?}` cannot leak it either. `ls attention`, `ls repos` and `github status` read the grant from
   `YANTRA_GITHUB_TOKEN` and nowhere else, because a terminal cannot read the daemon's `0600` file
-  back, and each refusal names that variable and the verb that writes the file.
+  back, and each refusal names that variable and the verb that writes the file. `chat new --issue`
+  alone asks `gh auth token` when the variable is unset, and says so on stderr. When neither gives a
+  token, it names both fixes: set the variable, or run `gh auth login` (Y-850).
 - **`github client-id` writes a third line to that file, and it is safe to print** (Y-393): a
   client id is not a secret (ADR-0023), unlike the two `relay` and `github login` write. It says
   the change takes effect at yantrad's next restart, the same note `relay` prints, because
