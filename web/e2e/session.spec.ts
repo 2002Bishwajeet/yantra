@@ -282,6 +282,14 @@ test.describe('the session screen, chat first', () => {
     await keyboardWalk(page, 12)
   })
 
+  test('the thread starts at the same edge as the header and the composer', async ({ page }) => {
+    await turn(page)
+    const left = async (selector: string) => (await page.locator(selector).first().boundingBox())!.x
+    const thread = await left('.chat__turns')
+    expect(Math.abs(thread - (await left('h1')))).toBeLessThan(2)
+    expect(Math.abs(thread - (await left('.composer-dock')))).toBeLessThan(2)
+  })
+
   test('looks like the board', async ({ page, size }) => {
     await turn(page)
     await screenshot(page, 'session-chat', 'busy', size)

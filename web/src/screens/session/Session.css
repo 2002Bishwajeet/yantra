@@ -156,7 +156,6 @@
   flex: 1;
   gap: 16px;
   width: min(100%, var(--m3-page-max-reading));
-  margin-inline: auto;
 }
 
 .chat__turns .turn {
