@@ -79,11 +79,15 @@ function mismatch(options: unknown): OriginMismatch | undefined {
   return new OriginMismatch(origin, rpId)
 }
 
-async function ceremony<T, C>(
+/** One passkey ceremony: the start, the browser's prompt, the finish. `again`
+ *  goes in the finish beside the credential, for a ceremony that approves
+ *  what the start named (ADR-0049 decision 3). */
+export async function ceremony<T, C>(
   start: string,
   finish: string,
   body: unknown,
   ask: (options: T) => Promise<C>,
+  again?: Record<string, unknown>,
 ): Promise<void> {
   const begun = await fetchJson<Begun<T>>(start, { method: 'POST', ...json(body) }, fields('ceremony', 'options'))
   const wrong = mismatch(begun.options.publicKey)
@@ -94,7 +98,7 @@ async function ceremony<T, C>(
   } catch (cause) {
     throw declined(cause)
   }
-  await fetchJson(finish, { method: 'POST', ...json({ ceremony: begun.ceremony, credential }) })
+  await fetchJson(finish, { method: 'POST', ...json({ ceremony: begun.ceremony, credential, ...again }) })
 }
 
 /** Sign in with a passkey this device already holds (decision 4). */

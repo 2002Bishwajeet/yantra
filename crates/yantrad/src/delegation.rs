@@ -525,7 +525,7 @@ async fn approve_start<I: Inventory + Clone + Send + Sync + 'static>(
     let relying = passkeys.relying(&origin).map_err(passkey::refused)?;
     let (ceremony, options) = passkeys
         .delegate_start(&relying, terms, uid, lent.clone(), &node)
-        .map_err(passkey::refused)?;
+        .map_err(unapproved)?;
     Ok(Json(Begun {
         ceremony,
         options,
@@ -560,7 +560,7 @@ async fn approve_finish<I: Inventory + Clone + Send + Sync + 'static>(
     let relying = passkeys.relying(&origin).map_err(passkey::refused)?;
     let made = passkeys
         .delegate_finish(&relying, &asked.ceremony, &asked.credential, &asked.terms)
-        .map_err(passkey::refused)?;
+        .map_err(unapproved)?;
     tracing::info!(
         "delegation made: account={} workspaces={} days={} with {}",
         made.account,
@@ -584,6 +584,18 @@ async fn approve_finish<I: Inventory + Clone + Send + Sync + 'static>(
         StatusCode::CREATED,
         Json(Shown::of(made, &state.fleet.delegations)),
     ))
+}
+
+/// [`passkey::refused`], but a passkey this hub does not hold is a 403 here.
+/// The caller is signed in, and a 401 would tell the dashboard that it is not.
+fn unapproved(error: passkey::Error) -> Refused {
+    match error {
+        passkey::Error::Unknown => verb(
+            StatusCode::FORBIDDEN,
+            "this passkey is not enrolled on this hub, so it approves nothing. Approve from a device that Settings, Devices lists",
+        ),
+        other => passkey::refused(other),
+    }
 }
 
 fn count(workspaces: usize) -> String {
@@ -1432,11 +1444,12 @@ mod tests {
     #[test]
     fn the_limits_answer_429_and_name_themselves() {
         for (limit, name) in [(Limit::Running, "`running`"), (Limit::Daily, "`daily`")] {
-            let Refused::Verb { status, said } = limited(limit) else {
-                panic!("a verb's refusal");
-            };
-            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-            assert!(said.contains(name), "{said}");
+            let refused = limited(limit);
+            assert!(
+                matches!(&refused, Refused::Verb { status, said }
+                    if *status == StatusCode::TOO_MANY_REQUESTS && said.contains(name)),
+                "{refused:?}"
+            );
         }
     }
 
@@ -1486,10 +1499,11 @@ mod tests {
                 } else {
                     body::<Steer>(&bytes).map(drop)
                 };
-                let Err(Refused::Verb { status, .. }) = refused else {
-                    panic!("{field} passed");
-                };
-                assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+                assert!(
+                    matches!(refused, Err(Refused::Verb { status, .. })
+                        if status == StatusCode::BAD_REQUEST),
+                    "{field}"
+                );
             }
         }
     }

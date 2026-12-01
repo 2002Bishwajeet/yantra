@@ -22,6 +22,8 @@ import type {
   Cloning,
   Commands,
   Connection,
+  DelegationTerms,
+  Delegations,
   Device,
   Event,
   Guest,

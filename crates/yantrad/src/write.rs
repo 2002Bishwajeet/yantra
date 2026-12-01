@@ -5557,11 +5557,7 @@ mod tests {
                     depth == 0
                 });
                 let call = &call[..end.expect("a route call closes")];
-                let mut quoted = call.split('"');
-                let (Some(_), Some(path), Some(_)) = (quoted.next(), quoted.next(), quoted.next())
-                else {
-                    panic!("a route with no path: {call}");
-                };
+                let path = call.split('"').nth(1).expect("a route names its path");
                 let handlers = &call[call.find(',').expect("a path and its handlers")..];
                 for method in ["get", "post", "put", "patch", "delete"] {
                     let names = handlers

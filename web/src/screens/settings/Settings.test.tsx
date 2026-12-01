@@ -18,6 +18,7 @@ describe('the settings screen', () => {
       'Agents',
       'Appearance',
       'Devices',
+      'Delegations',
       'About',
     ])
     expect(within(nav).getByRole('link', { name: 'General' }).getAttribute('aria-current')).toBe('page')

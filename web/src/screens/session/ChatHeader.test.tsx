@@ -185,6 +185,31 @@ describe('the breadcrumb', () => {
   })
 })
 
+describe('a thread that a delegate opened', () => {
+  const lent = contract.threads.map((one, at) => (at === 1 ? { ...one, openedBy: 'biswa' } : one))
+
+  it('says who started it in the header and on its row in the menu', async () => {
+    daemon([200, lent])
+    await show({ thread: '1a1b2c3d4e5f6a7b' })
+    const crumbs = await screen.findByRole('navigation', { name: 'Thread' })
+    // About has not named the hub here, so the label says "the hub".
+    expect(await within(crumbs).findByText('started by biswa on the hub')).toBeTruthy()
+    await openMenu(/started by biswa on the hub$/)
+    const all = await rows()
+    expect(within(all[1]!).getByText('started by biswa on the hub')).toBeTruthy()
+    expect(all[1]!.getAttribute('aria-label')).toContain('started by biswa on the hub')
+    expect(within(all[0]!).queryByText(/^started by/)).toBeNull()
+  })
+
+  it('says nothing on a thread the owner opened', async () => {
+    daemon([200, contract.threads])
+    await show({ thread: '1a1b2c3d4e5f6a7b' })
+    await screen.findByRole('button', { name: 'Threads, #488 A workspace lists its threads' })
+    expect(screen.queryByText(/^started by/)).toBeNull()
+    expect(reads.filter((one) => one === '/api/about')).toHaveLength(0)
+  })
+})
+
 describe('the thread menu', () => {
   it('reads once on mount, not on opening, and draws title, branch, state and PR for each thread', async () => {
     const asked = daemon([200, contract.threads])

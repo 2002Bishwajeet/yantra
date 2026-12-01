@@ -552,6 +552,40 @@
   padding-inline-start: 20px;
 }
 
+/* ADR-0049: the approval sheet's fields, and a delegation's uses. */
+.delegations__field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.delegations__field > p {
+  margin: 0;
+}
+
+.delegations__picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.delegations__uses {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 16px 12px;
+  list-style: none;
+}
+
+.delegations__use {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* A failed write's row sits inset under the row it failed on. */
 .devices__failed {
   padding: 0 8px 8px;
