@@ -548,3 +548,4 @@ Append-only. Newest last. One line per working session. Entries from M0 and M1 (
 - **2026-12-01** — **[Y-850](../tracker.md#3-task-board) is in review.** `yantra chat new --issue` now asks `gh auth token` when `YANTRA_GITHUB_TOKEN` is unset, and says so on stderr. With neither, it fails and names both fixes.
 - **2026-12-01** — **[Y-851](../tracker.md#3-task-board) is in review.** `probe`, `ls dirs`, `new --repo` and `clone --into` expand a leading `~/` on the machine the same way. A test covers each command.
 - **2026-12-01** — **[Y-852](../tracker.md#3-task-board) is in review.** `yantra join-script` writes nothing. With no key it prints the script and points to `yantra ssh-identity`.
+- **2026-12-01** — **[Y-849](../tracker.md#3-task-board) is in review.** MCP `start_task` now accepts `harness: "claude"`. It starts a Claude Code Chat thread in a new worktree, and `task_status`, `wait_task` and the dashboard report it. The four ACP harnesses are unchanged.
