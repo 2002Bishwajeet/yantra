@@ -569,12 +569,28 @@
   gap: 8px;
 }
 
+/* Three long labels do not fit a phone at the kit's padding, so the group takes the sheet's width. */
+.delegations__field .m3-segmented {
+  width: 100%;
+}
+
+.delegations__field .m3-segment {
+  gap: 4px;
+  min-width: 0;
+  padding: 0 6px;
+}
+
+/* The uses row lines up with the rows above it. */
+.delegations__log {
+  padding: 0 8px 0 16px;
+}
+
 .delegations__uses {
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin: 0;
-  padding: 4px 16px 12px;
+  padding: 4px 0 12px;
   list-style: none;
 }
 

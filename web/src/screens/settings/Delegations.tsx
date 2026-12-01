@@ -123,7 +123,7 @@ function Lent(props: { delegation: Delegation }) {
         <Refused key={`${one.at}-${at}`} refusal={one} />
       ))}
       {uses.length > 0 ? (
-        <li>
+        <li className="delegations__log">
           <Disclosure
             summary={
               <Text scale="body-medium">
