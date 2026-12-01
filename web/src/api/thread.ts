@@ -209,7 +209,9 @@ export type ChatFrame =
   /** `harness` is read only on the turn that opens a thread. `mode` and
    *  `interaction` hold for this turn; absent, they are supervised and build.
    *  A Claude turn reads `model` and `effort`; an ACP one ignores them.
-   *  `contextLength` reaches Claude, and Codex on the turn that starts it. */
+   *  `contextLength` reaches Claude, and Codex on the turn that starts it.
+   *  `steer` sends the text into the Claude turn that runs (Y-858); without
+   *  it, or when the turn cannot take it, the daemon queues the text. */
   | {
       type: 'turn'
       text: string
@@ -219,6 +221,7 @@ export type ChatFrame =
       model?: string
       effort?: Effort
       contextLength?: number
+      steer?: boolean
     }
   | { type: 'answer'; requestId: string; decision: Decision; answers?: Record<string, string[]> | null }
   /** Stops the turn; background tasks run on. */
@@ -263,8 +266,10 @@ export type ChatAttached = { type: 'attached'; path: string }
 export type ChatNotAttached = { type: 'notAttached'; kind: 'notAnImage' | 'unreachable'; said: string }
 
 /** The turns a person sent while one runs (Y-561), as they are now. The daemon
- *  sends them as one prompt when the turn ends, and `cancel` empties the list. */
-export type ChatQueue = { type: 'queue'; threadId: string; texts: string[] }
+ *  sends `texts` as one prompt when the turn ends. `steering` went into the
+ *  running turn, and Claude has not read them yet (Y-858); each leaves the list
+ *  when its `content.delta` arrives. `cancel` empties both lists. */
+export type ChatQueue = { type: 'queue'; threadId: string; texts: string[]; steering: string[] }
 
 /** One file of a branch diff. No counts is a binary file; `from` is a rename's
  *  old path. */

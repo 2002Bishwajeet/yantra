@@ -42,6 +42,17 @@
 //! follows the next keeper of its thread. A revert starts only with no turn
 //! started, running or queued, and none starts or queues while it runs.
 //!
+//! **A `turn` with `steer` goes into the running Claude turn** (Y-858). Claude
+//! reads it at its next tool result and writes it back there, and that copy is
+//! the `content.delta` the browser draws. Until then the text is in the
+//! [`QueueFrame`]'s `steering`. A turn that ends first leaves the line to
+//! Claude, which opens the next turn for it at once. So the turn that ended
+//! keeps no checkpoint, and the next turn's checkpoint and diff hold both
+//! turns. The message is queued instead when
+//! the thread is not Claude's, no turn is open, this `claude` writes no line
+//! back, or the message asks for a mode, model, effort or context length the
+//! turn does not run with. `cancel` unsends each line Claude has not read.
+//!
 //! **Each `turn` carries the thread's [`PermissionMode`]** (Y-453), and the
 //! keeper's `mode` file keeps it for a daemon that adopts the turn. A request
 //! the mode answers is answered here and never relayed, so the browser shows
@@ -410,6 +421,10 @@ enum Frame {
         #[serde(default, rename = "contextLength")]
         #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
         context: Option<ContextLength>,
+        /// Sends the text into the running turn. Without it the text is queued.
+        #[serde(default)]
+        #[cfg_attr(test, serde(skip_serializing_if = "std::ops::Not::not"))]
+        steer: bool,
     },
     Answer {
         #[serde(rename = "requestId")]
@@ -529,8 +544,9 @@ impl BranchDiffReply {
     }
 }
 
-/// The turns a person sent while one runs, as they are now. Like
-/// [`BranchDiffReply`], it is no journalled event.
+/// The turns a person sent while one runs, as they are now: `texts` wait for
+/// the turn's end, and `steering` went into the turn and Claude has not read
+/// them yet. Like [`BranchDiffReply`], it is no journalled event.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct QueueFrame {
@@ -538,15 +554,17 @@ struct QueueFrame {
     tag: &'static str,
     thread_id: String,
     texts: Vec<String>,
+    steering: Vec<String>,
 }
 
 impl QueueFrame {
     /// The queue of the thread whose keeper is `id`.
-    fn of(id: &str, next: &[Next]) -> Self {
+    fn of(id: &str, next: &[Next], steering: Vec<String>) -> Self {
         Self {
             tag: "queue",
             thread_id: id.rsplit('/').next().unwrap_or(id).to_owned(),
             texts: next.iter().map(|next| next.text.clone()).collect(),
+            steering,
         }
     }
 }
@@ -569,6 +587,8 @@ struct Next {
     /// A room's turn, which keeps the model, effort and context length the
     /// thread runs with.
     room: bool,
+    /// The person asked for it to go into the running turn.
+    steer: bool,
 }
 
 impl Next {
@@ -1756,11 +1776,18 @@ type Waiter = oneshot::Sender<Following>;
 type Following = Result<broadcast::Receiver<Sent>, Failure>;
 
 impl Held {
+    /// Whether `live` is the keeper the registry holds for its thread.
+    fn current(&self, live: &Live) -> bool {
+        self.lives
+            .get(&live.id)
+            .is_some_and(|held| std::ptr::eq(held.as_ref(), live))
+    }
+
     /// Takes the turns held for `live`'s thread, and tells every socket the queue is empty.
     fn drain_next(&mut self, live: &Live) -> Vec<Next> {
         let next = self.next.remove(&live.id).unwrap_or_default();
         if !next.is_empty() {
-            live.publish(&QueueFrame::of(&live.id, &[]), None);
+            live.publish(&QueueFrame::of(&live.id, &[], live.steering()), None);
             // [`Registry::turn`] counts a held turn as busy.
             live.lock().bump();
         }
@@ -1967,14 +1994,15 @@ impl Registry {
         self.lock().reverting.remove(id);
     }
 
-    /// Marks `live` busy with a turn. `Ok(false)` is a keeper that runs a turn or is closing.
+    /// Marks `live` busy with a turn. `Ok(false)` is a keeper that runs a turn, is closing, or
+    /// has a steered line for which Claude opens the next turn.
     fn mark_busy(&self, live: &Live) -> Result<bool, Failure> {
         let held = self.lock();
         if held.reverting.contains(&live.id) {
             return Err(elsewhere());
         }
         let mut state = live.lock();
-        if state.busy || state.closing {
+        if state.busy || state.closing || !state.steering.is_empty() {
             return Ok(false);
         }
         state.set_busy(true);
@@ -2019,21 +2047,51 @@ impl Registry {
     /// runs no turn and is not closing, has left the registry, or reverts gives `next` back.
     fn hold(&self, live: &Live, next: Next) -> Result<(), Next> {
         let mut held = self.lock();
-        let current = held
-            .lives
-            .get(&live.id)
-            .is_some_and(|held| std::ptr::eq(held.as_ref(), live));
-        let ending = {
-            let state = live.lock();
-            state.busy || state.checkpointing || state.closing
-        };
-        if !current || !ending || held.reverting.contains(&live.id) {
+        if !held.current(live) || !live.lock().holds() || held.reverting.contains(&live.id) {
             return Err(next);
         }
         let queue = held.next.entry(live.id.clone()).or_default();
         queue.push(next);
-        live.publish(&QueueFrame::of(&live.id, queue), None);
+        live.publish(&QueueFrame::of(&live.id, queue, live.steering()), None);
         Ok(())
+    }
+
+    /// Hands `next` to the task of `live`'s keeper, which sends it into the running turn or
+    /// holds it (Y-858). `Some` gives back a `next` that did not ask for that, or whose thread
+    /// has no Claude turn open with no checkpoint, close or revert under way.
+    fn steer(&self, live: &Live, next: Next, claude: bool) -> Option<Next> {
+        let open = {
+            let held = self.lock();
+            let state = live.lock();
+            held.current(live)
+                && !held.reverting.contains(&live.id)
+                && state.busy
+                && !state.checkpointing
+                && !state.closing
+        };
+        if !(next.steer && claude && open) {
+            return Some(next);
+        }
+        // A keeper whose task has ended takes no command.
+        match live.commands.send(Command::Steer(next)) {
+            Err(mpsc::error::SendError(Command::Steer(next))) => Some(next),
+            _ => None,
+        }
+    }
+
+    /// Keeps which steered lines Claude has not read in `live`'s thread, and tells every socket
+    /// when that changed.
+    fn set_steering(&self, live: &Live, steering: Vec<String>) {
+        let held = self.lock();
+        {
+            let mut state = live.lock();
+            if state.steering == steering {
+                return;
+            }
+            state.steering.clone_from(&steering);
+        }
+        let next = held.next.get(&live.id).map_or(&[][..], Vec::as_slice);
+        live.publish(&QueueFrame::of(&live.id, next, steering), None);
     }
 
     /// Takes the turns held for `live`'s thread and marks it busy with them, unless a turn runs
@@ -2057,7 +2115,13 @@ impl Registry {
 
     /// The queue of thread `id`, empty included, for a socket that attaches.
     fn queue_of(&self, id: &str) -> QueueFrame {
-        QueueFrame::of(id, self.lock().next.get(id).map_or(&[], Vec::as_slice))
+        let held = self.lock();
+        let steering = held.lives.get(id).map(|live| live.steering());
+        QueueFrame::of(
+            id,
+            held.next.get(id).map_or(&[], Vec::as_slice),
+            steering.unwrap_or_default(),
+        )
     }
 
     /// Marks a thread's keeper as being started or read back. `false` is a
@@ -2086,10 +2150,7 @@ impl Registry {
     /// turn started. `None` is a thread whose keeper is free or gone.
     fn queue(&self, id: &str, prompt: &str) -> Option<oneshot::Receiver<Woke>> {
         let mut held = self.lock();
-        if !held.lives.get(id).is_some_and(|live| {
-            let state = live.lock();
-            state.busy || state.checkpointing || state.closing
-        }) {
+        if !held.lives.get(id).is_some_and(|live| live.lock().holds()) {
             return None;
         }
         let (woke, heard) = oneshot::channel();
@@ -2245,6 +2306,8 @@ impl<M: Machine> Drop for Claim<M> {
 /// What a keeper's task is asked by a socket.
 enum Command {
     Turn(Next),
+    /// A turn to send into the running one, or to hold when it cannot go there.
+    Steer(Next),
     Answer {
         request: String,
         decision: Decision,
@@ -2308,9 +2371,17 @@ struct Published {
     said_open: bool,
     /// How the last turn ended and why a failed one failed, until the next starts.
     outcome: Option<(TurnState, Option<String>)>,
+    /// The texts sent into a Claude turn that Claude has not read yet (Y-858).
+    steering: Vec<String>,
 }
 
 impl Published {
+    /// Whether a turn sent now waits: a turn runs or keeps its checkpoint, the keeper
+    /// closes, or Claude opens the next turn for a steered line.
+    fn holds(&self) -> bool {
+        self.busy || self.checkpointing || self.closing || !self.steering.is_empty()
+    }
+
     /// Keeps what [`Registry::turn`] answers.
     fn fold(&mut self, event: &Event) {
         match event {
@@ -2385,6 +2456,7 @@ impl Live {
                 said: None,
                 said_open: false,
                 outcome: None,
+                steering: Vec::new(),
             }),
         });
         (live, received)
@@ -2411,16 +2483,22 @@ impl Live {
         self.lock().set_busy(busy);
     }
 
-    /// Whether a turn runs or its checkpoint is still being kept.
+    /// Whether a turn runs, its checkpoint is still being kept, or Claude opens the next
+    /// turn for a steered line.
     fn unsettled(&self) -> bool {
         let state = self.lock();
-        state.busy || state.checkpointing
+        state.busy || state.checkpointing || !state.steering.is_empty()
     }
 
-    /// Marks the keeper closing, so it takes no turn, unless one runs.
+    fn steering(&self) -> Vec<String> {
+        self.lock().steering.clone()
+    }
+
+    /// Marks the keeper closing, so it takes no turn, unless one runs or Claude opens one
+    /// for a steered line.
     fn close_unless_busy(&self) -> bool {
         let mut state = self.lock();
-        if state.busy {
+        if state.busy || !state.steering.is_empty() {
             return false;
         }
         state.closing = true;
@@ -2853,6 +2931,7 @@ async fn heard_frame<M: Machine, P: Peer>(
             model,
             effort,
             context,
+            steer,
         }) => {
             let asked = harness.as_deref().map(harness_named).transpose();
             let theirs = here.as_ref().map(|here| here.harness);
@@ -2892,14 +2971,19 @@ async fn heard_frame<M: Machine, P: Peer>(
                         effort,
                         context,
                         room: false,
+                        steer,
                     };
+                    let claude = theirs == Some(None);
                     let next = match &live {
-                        Some(live) => match machine.registry().hold(live, next) {
-                            Ok(()) => {
-                                tracing::info!("chat {name}: a turn waits for the running one");
-                                return true;
-                            }
-                            Err(next) => next,
+                        Some(live) => match machine.registry().steer(live, next, claude) {
+                            None => return true,
+                            Some(next) => match machine.registry().hold(live, next) {
+                                Ok(()) => {
+                                    tracing::info!("chat {name}: a turn waits for the running one");
+                                    return true;
+                                }
+                                Err(next) => next,
+                            },
                         },
                         None => next,
                     };
@@ -3768,7 +3852,8 @@ enum Turned<T> {
 }
 
 /// Starts `next`, or holds it behind the turn that another task started first, until
-/// [`CONNECT_WITHIN`]. `Ok(None)` is a held turn; the socket follows the next keeper.
+/// [`CONNECT_WITHIN`]. `Ok(None)` is a turn held or sent into the running one; the socket
+/// follows the next keeper.
 async fn start_or_hold<M: Machine>(
     machine: &Arc<M>,
     name: &str,
@@ -3779,7 +3864,11 @@ async fn start_or_hold<M: Machine>(
     let deadline = tokio::time::Instant::now() + CONNECT_WITHIN;
     loop {
         if let Some(live) = machine.registry().live(&here.place.id) {
-            match machine.registry().hold(&live, next) {
+            let claude = here.harness.is_none();
+            let Some(back) = machine.registry().steer(&live, next, claude) else {
+                return Ok(None);
+            };
+            match machine.registry().hold(&live, back) {
                 Ok(()) => {
                     tracing::info!("chat {name}: a turn waits for the running one");
                     return Ok(None);
@@ -3795,6 +3884,7 @@ async fn start_or_hold<M: Machine>(
             effort: next.effort,
             context: next.context,
             room: next.room,
+            steer: next.steer,
         };
         let turned = match here.harness {
             None => claude_turn(machine, name, &here.place, turn, unsubscribed).await?,
@@ -3979,6 +4069,7 @@ async fn acp_turn<M: Machine>(
         effort: None,
         context: None,
         room: false,
+        steer: false,
     }));
     Ok(Turned::Started(subscribed))
 }
@@ -4189,7 +4280,7 @@ async fn keep_claude<M: Machine>(
     // Background work pins the keeper, and every line Claude writes restarts the pin.
     let close_at = |claude: &ClaudeKeeper, quiet: tokio::time::Instant| {
         let state = live.lock();
-        (!state.busy && !state.closing).then(|| {
+        (!state.busy && !state.closing && state.steering.is_empty()).then(|| {
             if claude.session.background().is_empty() {
                 quiet + idle
             } else {
@@ -4205,9 +4296,21 @@ async fn keep_claude<M: Machine>(
             () = until(kill_at) => Heeded::Kill,
             () = until(closes) => Heeded::Idle,
         };
+        // After the copy of a steered line is drawn, so a socket draws the message first.
+        let steering_changes = match &heeded {
+            Heeded::Command(Some(Command::Steer(_) | Command::Cancel | Command::StopAll)) => true,
+            Heeded::Event(Some(event)) => matches!(
+                &event.event,
+                Event::ContentDelta(delta) if delta.stream_kind == StreamKind::UserText
+            ),
+            _ => false,
+        };
         match heeded {
             Heeded::Command(Some(Command::Turn(turn))) => {
                 send_turn(machine.as_ref(), &name, &place, &live, &mut claude, turn).await;
+            }
+            Heeded::Command(Some(Command::Steer(turn))) => {
+                steer(machine.as_ref(), &name, &place, &live, &mut claude, turn).await;
             }
             Heeded::Command(Some(Command::Answer {
                 request,
@@ -4222,6 +4325,8 @@ async fn keep_claude<M: Machine>(
                 if live.busy() {
                     claude.session.cancel();
                     kill_at.get_or_insert(tokio::time::Instant::now() + STOP_GRACE);
+                } else {
+                    claude.session.unsend();
                 }
             }
             Heeded::Command(Some(Command::StopTask { task, reply })) => {
@@ -4234,6 +4339,8 @@ async fn keep_claude<M: Machine>(
                 }
                 if live.busy() {
                     claude.session.cancel();
+                } else {
+                    claude.session.unsend();
                 }
                 live.lock().closing = true;
                 close_claude(&claude, &mut kill_at);
@@ -4283,7 +4390,15 @@ async fn keep_claude<M: Machine>(
                     if !live.lock().closing {
                         kill_at = None;
                     }
-                    claude_turn_ended(machine.as_ref(), &name, &place, &live, failed).await;
+                    // Claude opens the next turn at once for a line it has not read, and edits
+                    // the tree. So this turn keeps no checkpoint, and that turn's holds both.
+                    // `live` has the lines as of this event; the session may be ahead of it.
+                    let follows = !live.steering().is_empty();
+                    if follows {
+                        live.set_busy(false);
+                    } else {
+                        claude_turn_ended(machine.as_ref(), &name, &place, &live, failed).await;
+                    }
                     // A keeper with background work waits for it (ADR-0041 decision 9).
                     // A running claude may not see a later /login, so the
                     // turn after one starts a new claude (Y-815).
@@ -4303,7 +4418,9 @@ async fn keep_claude<M: Machine>(
                         tracing::info!("chat {name}: {why}, so the keeper is replaced");
                         close_claude(&claude, &mut kill_at);
                     }
-                    claude_next(machine.as_ref(), &name, &place, &live, &mut claude).await;
+                    if !follows {
+                        claude_next(machine.as_ref(), &name, &place, &live, &mut claude).await;
+                    }
                     quiet = tokio::time::Instant::now();
                 }
             }
@@ -4324,11 +4441,41 @@ async fn keep_claude<M: Machine>(
                 }
             }
         }
+        if steering_changes {
+            machine
+                .registry()
+                .set_steering(&live, claude.session.steering());
+        }
     }
     tracing::info!("chat {name}: claude ended");
+    // What Claude did not read goes to the next keeper, before what was held.
+    let (model, effort, context) = claude.session.picked();
+    let mut unread: Vec<Next> = claude
+        .session
+        .steering()
+        .into_iter()
+        .map(|text| Next {
+            text,
+            mode: claude.mode,
+            interaction: claude.session.interaction(),
+            model: model.clone(),
+            effort,
+            context,
+            room: false,
+            steer: false,
+        })
+        .collect();
+    machine.registry().set_steering(&live, Vec::new());
+    commands.close();
     let (queued, next) = finish(machine.as_ref(), &name, &place, &live).await;
     drop(claude);
-    let next = joined(next);
+    unread.extend(next);
+    while let Ok(command) = commands.try_recv() {
+        if let Command::Steer(late) = command {
+            unread.push(late);
+        }
+    }
+    let next = joined(unread);
     if next.is_some() || !queued.is_empty() {
         tokio::spawn(async move {
             // The person's turn first, so the room's prompts queue behind it.
@@ -4391,6 +4538,51 @@ async fn send_turn<M: Machine>(
         n,
         turn.text,
     ));
+}
+
+/// Sends a message into the running turn when the turn takes it: a turn is open, this
+/// `claude` writes its lines back, and the message asks for the modes, model, effort and
+/// context length the turn runs with. Any other message is held for the turn's end, so a
+/// changed mode is never dropped, or starts a turn when none runs now.
+async fn steer<M: Machine>(
+    machine: &M,
+    name: &str,
+    place: &Place,
+    live: &Live,
+    claude: &mut ClaudeKeeper,
+    mut turn: Next,
+) {
+    // A turn that is held here waits for the turn's end, in this keeper or the next.
+    turn.steer = false;
+    let same = turn.mode == claude.mode
+        && turn.interaction == claude.session.interaction()
+        && (turn.model.clone(), turn.effort, turn.context) == claude.session.picked();
+    if same && live.busy() && claude.session.steers() {
+        match claude.session.steer(&turn.text) {
+            Ok(()) => {
+                tracing::info!("chat {name}: a message went into the running turn");
+                return;
+            }
+            Err(error) => tracing::warn!("chat {name}: the message was not sent: {error}"),
+        }
+    }
+    let turn = match machine.registry().hold(live, turn) {
+        Ok(()) => {
+            tracing::info!("chat {name}: a turn waits for the running one");
+            return;
+        }
+        Err(turn) => turn,
+    };
+    // The turn ended after the socket looked.
+    match machine.registry().mark_busy(live) {
+        Ok(true) => {
+            tracing::info!("chat {name}: a turn started");
+            machine.registry().remember_mode(&live.id, turn.mode);
+            send_turn(machine, name, place, live, claude, turn).await;
+        }
+        Ok(false) => live.publish(&busy(), None),
+        Err(refusal) => live.publish(&refusal, None),
+    }
 }
 
 /// Keeps the session id of the turn that started, when it is new.
@@ -4599,6 +4791,7 @@ async fn claude_next<M: Machine>(
         effort: None,
         context: None,
         room: true,
+        steer: false,
     };
     send_turn(machine, name, place, live, claude, turn).await;
     tracing::info!(
@@ -4762,6 +4955,10 @@ async fn keep_acp<M: Machine>(
                     let _ = acp.agent.cancel(&acp.session);
                     kill_at.get_or_insert(tokio::time::Instant::now() + STOP_GRACE);
                 }
+            }
+            // Only a Claude keeper's task is sent one.
+            Step::Command(Some(Command::Steer(turn))) => {
+                let _ = machine.registry().hold(&live, turn);
             }
             Step::Command(Some(Command::StopTask { reply, .. })) => {
                 let _ = reply.send(Err(format!(
@@ -5081,6 +5278,7 @@ fn wake_on<M: Machine>(
                 effort: None,
                 context: None,
                 room: true,
+                steer: false,
             };
             match claude_turn(&machine, &name, &place, turn, false).await {
                 Ok(Turned::Started(_)) => {
@@ -5129,6 +5327,7 @@ pub async fn start_home(
         effort: None,
         context: None,
         room: false,
+        steer: false,
     };
     match claude_turn(&home, keep::HOME, &place, turn, false).await {
         Ok(Turned::Started(_)) => Ok(id),
@@ -5163,6 +5362,7 @@ async fn start_in<M: Machine>(
         effort: None,
         context: None,
         room: false,
+        steer: false,
     };
     let started = async {
         // As in `begin`: a turn with no checkpoint before it could not be reverted.
@@ -5225,6 +5425,7 @@ async fn steer_in<M: Machine>(
         effort: None,
         context: None,
         room: false,
+        steer: false,
     };
     let here = Here {
         place,
@@ -5375,6 +5576,7 @@ async fn adopt_claimed<M: Machine>(
                 let mut state = live.lock();
                 state.last = last_cursor(&replayed);
                 state.prompts = prompts;
+                state.steering = session.steering();
             }
             if !machine.registry().insert(&live) {
                 return Ok(());
@@ -5697,7 +5899,9 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                     effort: None,
                     context: None,
                     room: false,
+                    steer: false,
                 }],
+                vec!["use the new name".to_owned()],
             ))
             .expect("a queue serialises"),
         ),
@@ -5722,6 +5926,7 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                     model: None,
                     effort: None,
                     context: None,
+                    steer: false,
                 }),
                 frame(Frame::Turn {
                     text: "and the docs".to_owned(),
@@ -5731,6 +5936,7 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                     model: None,
                     effort: None,
                     context: None,
+                    steer: false,
                 }),
                 frame(Frame::Turn {
                     text: "think it through".to_owned(),
@@ -5740,6 +5946,17 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                     model: Model::try_from("opus".to_owned()).ok(),
                     effort: Some(Effort::High),
                     context: ContextLength::try_from(400_000).ok(),
+                    steer: false,
+                }),
+                frame(Frame::Turn {
+                    text: "use the new name".to_owned(),
+                    harness: None,
+                    mode: PermissionMode::Supervised,
+                    interaction: Interaction::Build,
+                    model: None,
+                    effort: None,
+                    context: None,
+                    steer: true,
                 }),
                 frame(Frame::Answer {
                     request_id: "r1".to_owned(),
@@ -6735,6 +6952,7 @@ mod tests {
                     model: None,
                     effort: None,
                     context: None,
+                    steer: false,
                 },
             ),
             (
@@ -6747,6 +6965,7 @@ mod tests {
                     model: None,
                     effort: None,
                     context: None,
+                    steer: false,
                 },
             ),
             (
@@ -6759,6 +6978,7 @@ mod tests {
                     model: None,
                     effort: None,
                     context: None,
+                    steer: false,
                 },
             ),
             (
@@ -6779,6 +6999,7 @@ mod tests {
                     model: Model::try_from("claude-opus-5-5".to_owned()).ok(),
                     effort: Some(Effort::Xhigh),
                     context: None,
+                    steer: false,
                 },
             ),
             (
@@ -6791,6 +7012,20 @@ mod tests {
                     model: None,
                     effort: None,
                     context: ContextLength::try_from(1_000_000).ok(),
+                    steer: false,
+                },
+            ),
+            (
+                r#"{"type":"turn","text":"hi","steer":true}"#,
+                Frame::Turn {
+                    text: "hi".to_owned(),
+                    harness: None,
+                    mode: PermissionMode::Supervised,
+                    interaction: Interaction::Build,
+                    model: None,
+                    effort: None,
+                    context: None,
+                    steer: true,
                 },
             ),
             (r#"{"type":"cancel"}"#, Frame::Cancel),
@@ -10062,7 +10297,12 @@ mod tests {
 
     /// The `queue` frame a thread's sockets get.
     fn queue(texts: &[&str]) -> Value {
-        json!({"type": "queue", "threadId": THREAD, "texts": texts})
+        queue_with(texts, &[])
+    }
+
+    /// The `queue` frame with the texts Claude has not read in the running turn.
+    fn queue_with(texts: &[&str], steering: &[&str]) -> Value {
+        json!({"type": "queue", "threadId": THREAD, "texts": texts, "steering": steering})
     }
 
     /// An attach sends the queue, an empty one too.
@@ -10427,6 +10667,364 @@ mod tests {
             "no turn started"
         );
         assert_eq!(lock(&script.modes).len(), 1);
+    }
+
+    /// A user line as Claude writes it back with `--replay-user-messages`.
+    fn copied(sent: &Value) -> Value {
+        let mut copy = sent.clone();
+        copy["isReplay"] = json!(true);
+        if copy.get("uuid").is_none() {
+            copy["uuid"] = json!("0b0b0b0b-0000-4000-8000-000000000000");
+        }
+        copy
+    }
+
+    fn tool_use() -> Value {
+        json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 6"}}]}})
+    }
+
+    fn tool_result() -> Value {
+        json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "done"}]}})
+    }
+
+    /// The first turn of a Claude thread, sent as `turn`, inside its first
+    /// tool call. `copies` is a claude that writes its lines back.
+    async fn a_turn_in_a_tool(script: &Arc<Script>, turn: Value, copies: bool) -> (Tab, Claude) {
+        let (mut tab, _served) = connect(Arc::clone(script), None);
+        tab.send(turn);
+        assert_eq!(tab.next().await["type"], "thread.started");
+        assert_eq!(tab.next().await["payload"]["itemId"], "user:1:1");
+        let mut claude = script.claude().await;
+        let prompt = claude.heard().await.expect("the prompt");
+        claude
+            .say(json!({"type": "system", "subtype": "init", "permissionMode": "default"}))
+            .await;
+        if copies {
+            claude.say(copied(&prompt)).await;
+        }
+        claude.say(tool_use()).await;
+        through(&mut tab, "item.started").await;
+        (tab, claude)
+    }
+
+    fn steer(text: &str) -> Value {
+        json!({"type": "turn", "text": text, "steer": true})
+    }
+
+    /// A steered message from the send to Claude's copy of the sent line.
+    async fn steered(tab: &mut Tab, claude: &mut Claude, text: &str) -> Value {
+        assert_eq!(tab.next_after(steer(text)).await, queue_with(&[], &[text]));
+        let sent = claude.heard().await.expect("the steered line");
+        assert_eq!(prompt_of(&sent), text);
+        assert!(sent["uuid"].is_string(), "{sent}");
+        sent
+    }
+
+    /// Y-858: a message sent during a Claude turn goes into it. It is in
+    /// `steering` until Claude reads it, and Claude's copy draws it there.
+    #[tokio::test]
+    async fn steer_a_message_goes_into_the_running_turn_and_is_drawn_where_claude_read_it() {
+        let script = Arc::new(Script {
+            threads: vec![place()],
+            ..Script::default()
+        });
+        let turn = json!({"type": "turn", "text": "fix the test"});
+        let (mut tab, mut claude) = a_turn_in_a_tool(&script, turn, true).await;
+        let sent = steered(&mut tab, &mut claude, "use the new name").await;
+        let (mut late, _served) = connect(Arc::clone(&script), Some(THREAD));
+        assert_eq!(
+            through(&mut late, "queue").await.last(),
+            Some(&queue_with(&[], &["use the new name"])),
+            "a tab that attaches"
+        );
+
+        claude.say(tool_result()).await;
+        claude.say(copied(&sent)).await;
+        let frames = through(&mut tab, "content.delta").await;
+        let drawn = &frames[frames.len() - 1];
+        assert_eq!(
+            frames[frames.len() - 2]["type"],
+            "item.completed",
+            "after the tool's result: {frames:?}"
+        );
+        assert_eq!(
+            drawn["payload"],
+            json!({"streamKind": "user_text", "delta": "use the new name",
+                   "itemId": format!("user:1:s:{}", sent["uuid"].as_str().expect("a uuid"))})
+        );
+        assert!(
+            drawn["cursor"].is_string(),
+            "the place Claude read it: {drawn}"
+        );
+        assert_eq!(tab.next().await, queue(&[]), "Claude read it");
+
+        claude.say(ended()).await;
+        let rest = through(&mut tab, "turn.diff.updated").await;
+        let count = |kind: &str| rest.iter().filter(|frame| frame["type"] == kind).count();
+        assert_eq!((count("turn.started"), count("turn.completed")), (0, 1));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "no prompt was written for it"
+        );
+        assert_eq!(lock(&script.modes).len(), 1, "one process");
+    }
+
+    /// Y-858: the queue stays for every case a running turn cannot take.
+    #[tokio::test]
+    async fn steer_is_queued_when_the_running_turn_cannot_take_it() {
+        // A claude that writes no line back, as one started before Y-858.
+        let script = Arc::new(Script::default());
+        let turn = json!({"type": "turn", "text": "fix the test"});
+        let (mut tab, mut claude) = a_turn_in_a_tool(&script, turn.clone(), false).await;
+        assert_eq!(tab.next_after(steer("one")).await, queue(&["one"]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "nothing reaches a claude that writes no copy"
+        );
+
+        // Another mode, and plan, are never dropped into a turn that runs without them.
+        let script = Arc::new(Script::default());
+        let (mut tab, mut claude) = a_turn_in_a_tool(&script, turn.clone(), true).await;
+        let mut other = steer("one");
+        other["mode"] = json!("full-access");
+        assert_eq!(tab.next_after(other).await, queue(&["one"]));
+        let mut plan = steer("two");
+        plan["interaction"] = json!("plan");
+        assert_eq!(tab.next_after(plan).await, queue(&["one", "two"]));
+        let mut model = steer("three");
+        model["model"] = json!("opus");
+        assert_eq!(tab.next_after(model).await, queue(&["one", "two", "three"]));
+        claude.say(ended()).await;
+        assert_eq!(until_prompt(&mut tab).await["delta"], "one\n\ntwo\n\nthree");
+
+        // A `turn` without `steer` is queued, as before.
+        let script = Arc::new(Script::default());
+        let (mut tab, _claude) = a_turn_in_a_tool(&script, turn, true).await;
+        assert_eq!(
+            tab.next_after(json!({"type": "turn", "text": "one"})).await,
+            queue(&["one"])
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_an_acp_thread_queues_it() {
+        let script = Arc::new(Script::default());
+        let (mut tab, _agent, _prompt) = an_opencode_thread(&script).await;
+        assert_eq!(
+            tab.next_after(steer("and the docs")).await,
+            queue(&["and the docs"])
+        );
+    }
+
+    /// Stop unsends what Claude has not read, and starts nothing.
+    #[tokio::test]
+    async fn steer_cancel_unsends_it_and_no_turn_starts() {
+        let script = Arc::new(Script::default());
+        let turn = json!({"type": "turn", "text": "fix the test"});
+        let (mut tab, mut claude) = a_turn_in_a_tool(&script, turn, true).await;
+        let sent = steered(&mut tab, &mut claude, "use the new name").await;
+
+        assert_eq!(tab.next_after(json!({"type": "cancel"})).await, queue(&[]));
+        assert_eq!(
+            claude.heard().await.expect("an unsend")["request"],
+            json!({"subtype": "cancel_async_message", "message_uuid": sent["uuid"]})
+        );
+        assert_eq!(
+            claude.heard().await.expect("an interrupt")["request"]["subtype"],
+            "interrupt"
+        );
+        claude.say(ended()).await;
+        until_turn_over(&script).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "no turn started"
+        );
+        assert_eq!(lock(&script.modes).len(), 1);
+    }
+
+    /// Fact 4: Claude opens the next turn for a line the turn did not read.
+    /// Until that turn ends, the thread starts no other turn and no revert.
+    /// Claude edits the tree at once, so the turn that ended keeps no
+    /// checkpoint, and the next turn's checkpoint holds both.
+    #[tokio::test]
+    async fn steer_a_turn_that_ends_first_leaves_the_message_to_claudes_next_turn() {
+        let script = Arc::new(Script::default());
+        let turn = json!({"type": "turn", "text": "fix the test"});
+        let (mut tab, mut claude) = a_turn_in_a_tool(&script, turn, true).await;
+        let sent = steered(&mut tab, &mut claude, "use the new name").await;
+        claude.say(ended()).await;
+        through(&mut tab, "turn.completed").await;
+
+        // The next frame is the queue's, so no diff was sent for the turn that ended.
+        assert_eq!(
+            tab.next_after(json!({"type": "turn", "text": "then the docs"}))
+                .await,
+            queue_with(&["then the docs"], &["use the new name"]),
+            "a turn sent now waits for Claude's own"
+        );
+        assert_eq!(
+            tab.next_after(json!({"type": "revert", "turn": 0})).await["kind"],
+            "busy"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "the daemon writes nothing for the line in flight"
+        );
+        assert_eq!(*lock(&script.checkpoints), 1, "checkpoint 0 alone");
+
+        claude
+            .say(json!({"type": "system", "subtype": "init"}))
+            .await;
+        assert_eq!(tab.next().await["type"], "turn.started");
+        claude.say(copied(&sent)).await;
+        assert_eq!(tab.next().await["payload"]["delta"], "use the new name");
+        assert_eq!(tab.next().await, queue(&["then the docs"]));
+        claude.say(ended()).await;
+        let kept = through(&mut tab, "turn.diff.updated").await;
+        assert_eq!(kept[kept.len() - 1]["payload"]["turn"], 1, "{kept:?}");
+        assert_eq!(*lock(&script.checkpoints), 2, "one for both turns");
+        assert_eq!(until_prompt(&mut tab).await["delta"], "then the docs");
+        assert_eq!(
+            prompt_of(&claude.heard().await.expect("a line")),
+            "then the docs"
+        );
+        assert_eq!(lock(&script.modes).len(), 1, "one process");
+    }
+
+    /// Claude opens that turn about 10 ms after the `result`, so the daemon can
+    /// read both together. The turn that ended still keeps no checkpoint.
+    #[tokio::test]
+    async fn steer_a_turn_claude_has_opened_already_is_not_checkpointed_under_it() {
+        let script = Arc::new(Script::default());
+        let turn = json!({"type": "turn", "text": "fix the test"});
+        let (mut tab, mut claude) = a_turn_in_a_tool(&script, turn, true).await;
+        let sent = steered(&mut tab, &mut claude, "use the new name").await;
+        tab.send(json!({"type": "turn", "text": "then the docs"}));
+        assert_eq!(
+            tab.next().await,
+            queue_with(&["then the docs"], &["use the new name"])
+        );
+        let together = [
+            ended(),
+            json!({"type": "system", "subtype": "init"}),
+            copied(&sent),
+        ];
+        claude
+            .0
+            .says
+            .write_all(&lines(&together))
+            .await
+            .expect("the pipe writes");
+
+        let frames = through(&mut tab, "queue").await;
+        let kinds: Vec<&str> = frames
+            .iter()
+            .filter_map(|frame| frame["type"].as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["turn.completed", "turn.started", "content.delta", "queue"],
+            "no diff under Claude's own turn"
+        );
+        assert_eq!(*lock(&script.checkpoints), 1, "checkpoint 0 alone");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "the queue waits for Claude's own turn"
+        );
+
+        claude.say(ended()).await;
+        let kept = through(&mut tab, "turn.diff.updated").await;
+        assert_eq!(kept[kept.len() - 1]["payload"]["turn"], 1, "{kept:?}");
+        assert_eq!(until_prompt(&mut tab).await["delta"], "then the docs");
+    }
+
+    /// A claude that ends, or whose stdin is gone, leaves what it did not
+    /// read to the next keeper, before what was queued.
+    #[tokio::test]
+    async fn steer_a_keeper_that_ends_gives_its_lines_in_flight_to_the_next_keeper() {
+        let script = Arc::new(Script::default());
+        let turn = json!({"type": "turn", "text": "fix the test"});
+        let (mut tab, mut claude) = a_turn_in_a_tool(&script, turn, true).await;
+        steered(&mut tab, &mut claude, "one").await;
+        // Stdin goes: the next line is written to nothing, and the one after is refused.
+        lock(&script.keep)
+            .as_ref()
+            .expect("a keeper")
+            .stdin
+            .send_replace(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            tab.next_after(steer("two")).await,
+            queue_with(&[], &["one", "two"])
+        );
+        assert_eq!(
+            tab.next_after(steer("three")).await,
+            queue_with(&["three"], &["one", "two"]),
+            "a write that fails queues the message"
+        );
+
+        drop(claude);
+        let mut next = script.claude().await;
+        assert_eq!(
+            prompt_of(&next.heard().await.expect("a prompt")),
+            "one\n\ntwo\n\nthree"
+        );
+        let frames = through(&mut tab, "content.delta").await;
+        assert!(frames.contains(&queue(&[])), "{frames:?}");
+        assert_eq!(frames[frames.len() - 1]["payload"]["itemId"], "user:2:1");
+    }
+
+    /// A daemon that adopts a keeper knows what its claude has not read.
+    #[tokio::test]
+    async fn steer_an_adopted_keeper_has_its_lines_in_flight() {
+        let uuid = "5f0c7d1e-8a53-4c63-9b0a-2f4f6d0f2c11";
+        let prompt = json!({"type": "user", "message": {"role": "user",
+            "content": [{"type": "text", "text": "fix it"}]}});
+        let mut sent = json!({"type": "user", "message": {"role": "user",
+            "content": [{"type": "text", "text": "use the new name"}]}});
+        sent["uuid"] = json!(uuid);
+        let script = Arc::new(
+            Script {
+                threads: vec![place()],
+                ..Script::default()
+            }
+            .keeping(Journal {
+                run: "7".to_owned(),
+                input: lines(&[prompt.clone(), sent.clone()]),
+                out: lines(&[
+                    json!({"type": "system", "subtype": "init", "permissionMode": "default"}),
+                    copied(&prompt),
+                    tool_use(),
+                ]),
+                ..Journal::default()
+            }),
+        );
+        let (mut tab, _served) = connect(Arc::clone(&script), Some(THREAD));
+        assert_eq!(
+            through(&mut tab, "queue").await.last(),
+            Some(&queue_with(&[], &["use the new name"]))
+        );
+        let mut claude = script.claude().await;
+        claude.say(tool_result()).await;
+        claude.say(copied(&sent)).await;
+        let frames = through(&mut tab, "content.delta").await;
+        assert_eq!(
+            frames[frames.len() - 1]["payload"]["itemId"],
+            format!("user:7:s:{uuid}")
+        );
+        assert_eq!(tab.next().await, queue(&[]));
     }
 
     #[tokio::test]
@@ -11091,6 +11689,7 @@ mod tests {
             effort: None,
             context: None,
             room: false,
+            steer: false,
         }
     }
 

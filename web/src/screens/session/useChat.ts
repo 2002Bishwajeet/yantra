@@ -54,7 +54,7 @@ export function useChat(target: ChatTarget, thread: string | undefined, onThread
         }
         dispatch({ type: 'event', event })
       },
-      onQueue: (queue) => dispatch({ type: 'queue', texts: queue.texts }),
+      onQueue: (queue) => dispatch({ type: 'queue', texts: queue.texts, steering: queue.steering }),
       onBranchDiff: (diff) => {
         asking.current = false
         setBranch({ state: 'ready', diff })

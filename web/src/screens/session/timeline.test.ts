@@ -88,11 +88,42 @@ describe('the timeline', () => {
 
   it('keeps the queued turns the daemon names, and clears them with an empty list', () => {
     const started = fold([{ type: 'sent' }, event({ threadId: 't', type: 'turn.started' })])
-    const queued = fold([{ type: 'queue', texts: chatQueue.texts }, { type: 'sent' }], started)
+    const queued = fold([{ type: 'queue', texts: chatQueue.texts, steering: [] }, { type: 'sent' }], started)
     expect(queued.queued).toEqual(['and the docs'])
     expect(queued.turn).toBe('running')
-    expect(reduce(queued, { type: 'queue', texts: [] }).queued).toEqual([])
+    expect(reduce(queued, { type: 'queue', texts: [], steering: [] }).queued).toEqual([])
     expect(reduce(queued, { type: 'reset' }).queued).toEqual([])
+  })
+
+  it('keeps what is on its way into the turn beside what is queued (Y-858)', () => {
+    const started = fold([{ type: 'sent' }, event({ threadId: 't', type: 'turn.started' })])
+    const sent = reduce(started, { type: 'queue', texts: chatQueue.texts, steering: chatQueue.steering })
+    expect(sent.steering).toEqual(['use the new name'])
+    expect(sent.queued).toEqual(['and the docs'])
+    expect(reduce(sent, { type: 'queue', texts: chatQueue.texts, steering: [] }).steering).toEqual([])
+    expect(reduce(sent, { type: 'reset' }).steering).toEqual([])
+  })
+
+  it('gives a message that comes while a turn runs the turn it went into, and draws it once (Y-858)', () => {
+    const delta = (text: string, itemId: string) =>
+      event({ threadId: 't', type: 'content.delta', payload: { streamKind: 'user_text', delta: text, itemId } })
+    const turn = event({ threadId: 't', type: 'turn.started' })
+    const done = event({ threadId: 't', type: 'turn.completed', payload: { state: 'completed' } })
+    const read = fold([
+      { type: 'sent' },
+      delta('fix it', 'user:1:1'),
+      turn,
+      delta('use the new name', 'user:1:s:u1'),
+      // A reopen sends the copy again, and it is drawn once.
+      delta('use the new name', 'user:1:s:u1'),
+      done,
+      delta('and the docs', 'user:1:2'),
+    ])
+    expect(read.entries).toEqual([
+      { kind: 'message', id: 'user:1:1', who: 'you', text: 'fix it', turn: 0 },
+      { kind: 'message', id: 'user:1:s:u1', who: 'you', text: 'use the new name', turn: 1 },
+      { kind: 'message', id: 'user:1:2', who: 'you', text: 'and the docs', turn: 1 },
+    ])
   })
 
   it('numbers each turn that starts, and keeps how each ended', () => {

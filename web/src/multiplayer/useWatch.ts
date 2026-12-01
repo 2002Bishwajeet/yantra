@@ -67,7 +67,7 @@ export function useWatch(onEnded: (why: VisitErrorKind) => void) {
         if (event.type === 'thread.started') setTrouble(null)
         dispatch({ type: 'event', event })
       },
-      onQueue: (queue) => dispatch({ type: 'queue', texts: queue.texts }),
+      onQueue: (queue) => dispatch({ type: 'queue', texts: queue.texts, steering: queue.steering }),
       onError: (error) => {
         const next = troubleOf(error.kind)
         if (next === null) return

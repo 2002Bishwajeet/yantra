@@ -71,6 +71,8 @@ export type Timeline = {
   ended: TurnCompleted | null
   /** What the person sent while a turn ran, which the daemon sends when it ends (Y-561). */
   queued: string[]
+  /** What the person sent into the running turn, which Claude has not read yet (Y-858). */
+  steering: string[]
   /** The tasks the agent runs past its turn, as the agent last listed them (ADR-0041). */
   background: BackgroundTask[]
 }
@@ -88,6 +90,7 @@ export const empty: Timeline = {
   worked: {},
   ended: null,
   queued: [],
+  steering: [],
   background: [],
 }
 
@@ -99,8 +102,8 @@ export type Action =
   | { type: 'refused' }
   /** A reopened socket replays the thread from the start. */
   | { type: 'reset' }
-  /** The daemon's list of queued turns, as it is now. */
-  | { type: 'queue'; texts: string[] }
+  /** The daemon's lists of queued turns and of texts on their way into the turn, as they are now. */
+  | { type: 'queue'; texts: string[]; steering: string[] }
 
 const WHO = { user_text: 'you', assistant_text: 'agent', reasoning_text: 'thinking' } as const
 
@@ -116,7 +119,7 @@ export function reduce(timeline: Timeline, action: Action): Timeline {
     case 'reset':
       return { ...empty, thread: timeline.thread, harness: timeline.harness }
     case 'queue':
-      return { ...timeline, queued: action.texts }
+      return { ...timeline, queued: action.texts, steering: action.steering }
     case 'event':
       return fold(timeline, action.event)
   }

@@ -169,6 +169,7 @@ export type ChatSocket = {
   /** `false` when the socket is not open, so nothing was sent. */
   /** `harness` opens a thread; the daemon ignores it on a later turn. */
   /** `model` and `effort` are Claude's; `null` or absent sends none, as with `contextLength`. */
+  /** `steer` sends the text into the running Claude turn; without it the daemon queues the text. */
   send: (
     text: string,
     harness?: Harness,
@@ -177,6 +178,7 @@ export type ChatSocket = {
     model?: ClaudeModel | null,
     effort?: Effort | null,
     contextLength?: ContextLength | null,
+    steer?: boolean,
   ) => boolean
   answer: (requestId: string, decision: Decision, answers?: Record<string, string[]>) => boolean
   stop: () => boolean
@@ -250,13 +252,11 @@ function branchDiffOf(said: object): ChatBranchDiff | null {
   return said as ChatBranchDiff
 }
 
+const isTexts = (list: unknown) => Array.isArray(list) && list.every((text) => typeof text === 'string')
+
 function queueOf(said: object): ChatQueue | null {
   const q = said as Partial<Record<keyof ChatQueue, unknown>>
-  return typeof q.threadId === 'string' &&
-    Array.isArray(q.texts) &&
-    q.texts.every((text) => typeof text === 'string')
-    ? (said as ChatQueue)
-    : null
+  return typeof q.threadId === 'string' && isTexts(q.texts) && isTexts(q.steering) ? (said as ChatQueue) : null
 }
 
 /** A daemon frame, or `null` for one this dashboard cannot read. */
@@ -552,7 +552,7 @@ export function openChat(
   waiting = setTimeout(open, 0)
 
   return {
-    send: (text, harness, mode, interaction, model, effort, contextLength) => {
+    send: (text, harness, mode, interaction, model, effort, contextLength, steer) => {
       const sent = send({
         type: 'turn',
         text,
@@ -562,6 +562,7 @@ export function openChat(
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
         ...(contextLength ? { contextLength } : {}),
+        ...(steer ? { steer } : {}),
       })
       // A turn that fails before it starts still gets its own error.
       if (sent) turn = ++sends

@@ -842,6 +842,13 @@
   white-space: nowrap;
 }
 
+/* Y-858: what went into the running turn and is not read yet. The mark says it is on its way. */
+.chat__steering .chat__queued-title {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
 /* ADR-0041: the agent's background tasks, each with a Stop that a thumb reaches. */
 .chat__background {
   padding-right: 8px;

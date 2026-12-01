@@ -16,6 +16,28 @@
 //! `set_permission_mode`, `set_model`, `apply_flag_settings` and `stop_task`
 //! are answered on stdin too. The process exits once stdin closes. No prompt,
 //! output or file content is ever logged.
+//!
+//! **A user line written during a turn steers it** (Y-858). Measured on claude
+//! 2.1.333 with `--replay-user-messages`. `tests/claude.rs` proves facts 1, 2,
+//! 4, 5 and 6 on the fixture's claude, which is 2.1.291:
+//!
+//! 1. Claude reads the line at the turn's next tool result. The turn keeps its
+//!    one `result` and gets no second `init`.
+//! 2. Claude writes each user line back, `"isReplay":true`, where it read it.
+//!    The copy carries the `uuid` the sent line had. Without the flag, stdout
+//!    does not show where Claude read a line.
+//! 3. A line with a `uuid` also gets `command_lifecycle` lines: `command_uuid`
+//!    and a `state` of `queued`, `started`, `completed` or `cancelled`.
+//! 4. A line that arrives after the last tool result opens its own turn after
+//!    the `result`: `init`, the copy, `result`. Claude does this itself, 10 ms
+//!    after the turn ended in the recorded run, so nothing sent at the
+//!    `result` reaches Claude before that turn opens.
+//! 5. `cancel_async_message` with `message_uuid` removes a line Claude has not
+//!    read yet, and answers `{cancelled: true}`.
+//! 6. `interrupt` leaves a line in flight queued, and Claude then opens a turn
+//!    for it. So [`Session::cancel`] unsends first.
+//!
+//! Only a steered line carries a `uuid`, so `in` alone says which line is which.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -61,6 +83,9 @@ pub enum Error {
 
     #[error("{0} is not a chat thread")]
     NotAThread(String),
+
+    #[error("no random bytes for a message id")]
+    Random(#[source] std::io::Error),
 }
 
 /// Every event of the session, in order. It ends once Claude's stdout has.
@@ -311,9 +336,62 @@ impl Session {
         self.shared.resolve(request, pending, decision, answers)
     }
 
-    /// Refuses whatever is waiting and asks Claude to stop the turn. Stdin
-    /// stays open, so the background tasks run on (ADR-0041 decision 6).
+    /// Sends `text` into the running turn. Claude reads it at its next tool
+    /// result, or in a turn of its own when the running one ends first, and
+    /// writes it back there, which makes the event the browser draws.
+    pub fn steer(&self, text: &str) -> Result<(), Error> {
+        let uuid = agent::uuid().map_err(Error::Random)?;
+        let mut line = user(text);
+        line["uuid"] = json!(uuid);
+        // Under the lock, so the copy is never read before the line is in flight.
+        let mut state = self.shared.lock();
+        self.shared.send(&line)?;
+        state.steers.push(Steer {
+            uuid,
+            text: text.to_owned(),
+            unsent: false,
+        });
+        Ok(())
+    }
+
+    /// Whether a line sent now steers: Claude writes user lines back, and a
+    /// turn is open that nobody cancelled.
+    pub fn steers(&self) -> bool {
+        let state = self.shared.lock();
+        state.copies && state.open && !state.cancelled
+    }
+
+    /// The steered lines Claude has not read yet, in the order sent.
+    pub fn steering(&self) -> Vec<String> {
+        steering(&self.shared.lock())
+    }
+
+    /// Asks Claude to drop each steered line it has not read yet. A line it
+    /// reads first is still drawn.
+    pub fn unsend(&self) {
+        let unsent: Vec<String> = {
+            let mut state = self.shared.lock();
+            let lines = state.steers.iter_mut().filter(|steer| !steer.unsent);
+            lines
+                .map(|steer| {
+                    steer.unsent = true;
+                    steer.uuid.clone()
+                })
+                .collect()
+        };
+        for uuid in unsent {
+            let _ = self.shared.request(
+                "unsend",
+                json!({"subtype": "cancel_async_message", "message_uuid": uuid}),
+            );
+        }
+    }
+
+    /// Refuses whatever is waiting, unsends what is in flight and asks Claude
+    /// to stop the turn. Stdin stays open, so the background tasks run on
+    /// (ADR-0041 decision 6).
     pub fn cancel(&self) {
+        self.unsend();
         let waiting: Vec<(String, Pending)> = {
             let mut state = self.shared.lock();
             state.cancelled = true;
@@ -367,6 +445,15 @@ impl Session {
         self.shared.lock().picked.clone()
     }
 
+    /// Whether Claude runs in its plan mode now.
+    pub fn interaction(&self) -> chat::Interaction {
+        if self.shared.lock().flag.as_deref() == Some(PLAN) {
+            chat::Interaction::Plan
+        } else {
+            chat::Interaction::Build
+        }
+    }
+
     /// When Claude last wrote any line, an event or not.
     pub fn heard(&self) -> Option<tokio::time::Instant> {
         self.shared.lock().heard
@@ -386,7 +473,8 @@ impl Session {
 /// The other two name `default`, so a machine's `permissions.defaultMode`
 /// cannot turn approval off. `Plan` is Claude's own `plan` whatever the mode
 /// (Y-565). `model`, `effort` and `context` reach Claude only when the person
-/// picked them (Y-564, Y-663). `mcp` adds the room server and lets a woken turn
+/// picked them (Y-564, Y-663). `--replay-user-messages` makes Claude write each
+/// user line back where it read it (Y-858). `mcp` adds the room server and lets a woken turn
 /// use its tools without a prompt (ADR-0038 decision 2). The task tools are
 /// Claude's plan, and `-p` has them only when asked for (`Tasks`).
 #[allow(clippy::too_many_arguments)]
@@ -417,7 +505,7 @@ pub fn command(
          mkdir -p -m 700 {images} || exit 1\n\
          {prelude}{resume}\
          exec \"$c\" --add-dir {images} {rooms}--permission-mode {mode} {model}{effort}{context}-p --input-format stream-json --output-format stream-json --verbose \
-         --include-partial-messages --permission-prompt-tool stdio \"$@\"\n",
+         --include-partial-messages --replay-user-messages --permission-prompt-tool stdio \"$@\"\n",
         worktree = sq(worktree),
         images = keeper.images(),
         prelude = mcp.map_or_else(String::new, |mcp| mcp.prelude(keeper)),
@@ -452,6 +540,15 @@ pub fn prompted(thread: &str, run: &str, n: usize, text: String) -> ThreadEvent 
             item_id: Some(format!("user:{run}:{n}")),
         }),
     }
+}
+
+/// A steered message as the browser draws it, where Claude read it.
+fn steered(run: Option<&str>, steer: Steer) -> Event {
+    Event::ContentDelta(chat::ContentDelta {
+        stream_kind: chat::StreamKind::UserText,
+        delta: steer.text,
+        item_id: Some(format!("user:{}:s:{}", run.unwrap_or_default(), steer.uuid)),
+    })
 }
 
 const EXIT_PLAN_MODE: &str = "ExitPlanMode";
@@ -516,10 +613,12 @@ impl Mcp {
     }
 }
 
+const PLAN: &str = "plan";
+
 /// T3 Code maps the same two modes to Claude's own (`ClaudeAdapter.ts`).
 fn flag(mode: chat::PermissionMode, interaction: chat::Interaction) -> &'static str {
     if interaction == chat::Interaction::Plan {
-        return "plan";
+        return PLAN;
     }
     match mode {
         chat::PermissionMode::Auto => "auto",
@@ -544,6 +643,11 @@ fn user(text: &str) -> Value {
         "type": "user",
         "message": {"role": "user", "content": [{"type": "text", "text": text}]},
     })
+}
+
+fn steering(state: &State) -> Vec<String> {
+    let lines = state.steers.iter().filter(|steer| !steer.unsent);
+    lines.map(|steer| steer.text.clone()).collect()
 }
 
 fn background_ids(state: &State) -> Vec<String> {
@@ -590,6 +694,23 @@ struct State {
     background: Vec<chat::BackgroundTask>,
     /// When Claude last wrote a line, which pins a keeper with background work.
     heard: Option<tokio::time::Instant>,
+    /// The steered lines Claude has not written back yet, in the order sent.
+    steers: Vec<Steer>,
+    /// Claude wrote a user line back, so it runs with `--replay-user-messages`.
+    copies: bool,
+    /// Claude wrote back the prompt of the open turn. A turn with none was
+    /// opened for a steered line or by a wake.
+    prompted: bool,
+}
+
+/// One line sent into a running turn.
+#[derive(Debug)]
+struct Steer {
+    uuid: String,
+    text: String,
+    /// The person took it back, so it is in flight no more. Claude may still
+    /// read it first.
+    unsent: bool,
 }
 
 /// A `can_use_tool` request Claude is waiting on.
@@ -790,9 +911,55 @@ impl Shared {
                     }
                 }
             }
+            // A copy of a line that was sent. A steered one is drawn here,
+            // where Claude read it.
+            Line::User {
+                is_replay: true,
+                uuid,
+                ..
+            } => {
+                let steer = {
+                    let mut state = self.lock();
+                    state.copies = true;
+                    let at = state
+                        .steers
+                        .iter()
+                        .position(|steer| Some(&steer.uuid) == uuid.as_ref());
+                    match at {
+                        Some(at) => {
+                            // A turn Claude opened for this line is not the next prompt's.
+                            if !state.prompted
+                                && let Some(wake @ false) = state.wakes.last_mut()
+                            {
+                                *wake = true;
+                                state.waiting += 1;
+                            }
+                            Some(state.steers.remove(at))
+                        }
+                        None => {
+                            state.prompted = true;
+                            None
+                        }
+                    }
+                };
+                if let Some(steer) = steer {
+                    self.emit(steered(self.run.as_deref(), steer));
+                }
+            }
+            Line::CommandLifecycle {
+                command_uuid,
+                state,
+            } => {
+                if state == "cancelled" {
+                    self.lock()
+                        .steers
+                        .retain(|steer| steer.uuid != command_uuid);
+                }
+            }
             Line::User {
                 message,
                 tool_use_result,
+                ..
             } => {
                 for block in message.content.blocks() {
                     if let Block::ToolResult {
@@ -849,6 +1016,7 @@ impl Shared {
                     if opened {
                         state.open = true;
                         state.message = None;
+                        state.prompted = false;
                         let wake = state.waiting == 0;
                         state.waiting = state.waiting.saturating_sub(1);
                         state.wakes.push(wake);
@@ -1313,12 +1481,31 @@ pub fn replay(thread: &str, run: &str, out: &[u8], input: &[u8]) -> Replayed {
     let mut interrupted = false;
     for (line, _) in sent {
         match serde_json::from_slice::<Sent>(line) {
-            Ok(Sent::User { message }) => {
+            Ok(Sent::User {
+                message,
+                uuid: Some(uuid),
+            }) => state.steers.push(Steer {
+                uuid,
+                text: message.content.text().unwrap_or_default(),
+                unsent: false,
+            }),
+            Ok(Sent::User {
+                message,
+                uuid: None,
+            }) => {
                 prompts.push(message.content.text().unwrap_or_default());
                 interrupted = false;
             }
             Ok(Sent::ControlRequest { request }) if request.subtype == "interrupt" => {
                 interrupted = true;
+            }
+            Ok(Sent::ControlRequest { request }) if request.subtype == "cancel_async_message" => {
+                let mut lines = state.steers.iter_mut();
+                if let Some(steer) =
+                    lines.find(|steer| Some(&steer.uuid) == request.message_uuid.as_ref())
+                {
+                    steer.unsent = true;
+                }
             }
             Ok(Sent::ControlResponse { response }) => {
                 if let Some(answer) = response.response {
@@ -1402,6 +1589,17 @@ enum Line {
         /// Claude's own record of a tool's result; read for a `TaskCreate`'s id.
         #[serde(default)]
         tool_use_result: Value,
+        /// A line written back with `--replay-user-messages`, not a tool's result.
+        #[serde(default, rename = "isReplay")]
+        is_replay: bool,
+        /// A copy's is the `uuid` its sent line had.
+        #[serde(default)]
+        uuid: Option<String>,
+    },
+    /// What became of a sent line that had a `uuid`.
+    CommandLifecycle {
+        command_uuid: String,
+        state: String,
     },
     ControlRequest {
         request_id: String,
@@ -1713,9 +1911,12 @@ struct ModelUsage {
 enum Sent {
     User {
         message: Message,
+        /// Only a steered line has one.
+        #[serde(default)]
+        uuid: Option<String>,
     },
     ControlRequest {
-        request: Interrupt,
+        request: Requested,
     },
     ControlResponse {
         response: Responded,
@@ -1725,8 +1926,11 @@ enum Sent {
 }
 
 #[derive(Deserialize)]
-struct Interrupt {
+struct Requested {
     subtype: String,
+    /// The line a `cancel_async_message` unsends.
+    #[serde(default)]
+    message_uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2433,7 +2637,8 @@ mod tests {
         assert!(script.contains("\nexport CLAUDE_CODE_ENABLE_TODO_TOOLS=1\n"));
         assert!(script.ends_with(&format!(
             "exec \"$c\" --add-dir {IMAGES} --permission-mode default -p --input-format stream-json \
-             --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio \"$@\"\n"
+             --output-format stream-json --verbose --include-partial-messages --replay-user-messages \
+             --permission-prompt-tool stdio \"$@\"\n"
         )));
 
         let hostile = command(
@@ -3689,5 +3894,326 @@ mod tests {
         let last_line = ACCEPT.lines().last().map_or(0, str::len) + 1;
         assert_eq!(replayed.offset, (ACCEPT.len() - last_line) as u64);
         assert!(replayed.running());
+    }
+
+    /// The recorded 2.1.333 run (Y-858): one line read at the first tool
+    /// result, one unsent before Claude read it, and one sent after the last
+    /// tool result, which Claude gave a turn of its own.
+    const STEER: &str = include_str!("../tests/recordings/claude-2.1.333-steer.jsonl");
+    const READ_IN_TURN: &str = "63ca2742-c6a9-40d3-aef5-a1f65d12a0b2";
+    const UNSENT: &str = "6b73f354-88fe-4228-af19-762507f45d87";
+    const READ_AFTER: &str = "9ac2e15f-8fd1-4f10-b3c8-48f7e286779c";
+
+    /// A sent line as Claude writes it back with `--replay-user-messages`.
+    fn copy(sent: &Value) -> Value {
+        let mut copy = sent.clone();
+        copy["isReplay"] = json!(true);
+        if copy.get("uuid").is_none() {
+            copy["uuid"] = json!("0b0b0b0b-0000-4000-8000-000000000000");
+        }
+        copy
+    }
+
+    fn steered_line(text: &str, uuid: &str) -> Value {
+        let mut line = user(text);
+        line["uuid"] = json!(uuid);
+        line
+    }
+
+    /// The user texts among `events`, each with its item and whether it has a cursor.
+    fn user_texts(events: &[ThreadEvent]) -> Vec<(String, String, bool)> {
+        events
+            .iter()
+            .filter_map(|event| match &event.event {
+                Event::ContentDelta(delta) if delta.stream_kind == StreamKind::UserText => Some((
+                    delta.delta.clone(),
+                    delta.item_id.clone().unwrap_or_default(),
+                    event.cursor.is_some(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A kept session whose turn is open and whose prompt Claude wrote back.
+    async fn kept_and_open() -> (Session, Events, Fake, String) {
+        let (session, mut events, mut fake) = kept();
+        let prompt = fake.receive().await.expect("the prompt");
+        let out = line(&init()) + &line(&copy(&prompt));
+        fake.play(&out).await;
+        through(&mut events, |event| *event == Event::TurnStarted).await;
+        (session, events, fake, out)
+    }
+
+    #[tokio::test]
+    async fn a_steer_writes_one_line_with_a_uuid_and_opens_no_turn() {
+        let (session, mut events, mut fake) = kept();
+        let prompt = fake.receive().await.expect("the prompt");
+        assert!(prompt.get("uuid").is_none(), "a turn's prompt has no uuid");
+        fake.play(&line(&init())).await;
+        through(&mut events, |event| *event == Event::TurnStarted).await;
+        assert!(
+            !session.steers(),
+            "no copy was seen, so this claude may not write one"
+        );
+        fake.play(&line(&copy(&prompt))).await;
+        fake.play(&line(&json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": TOOL, "name": "Bash", "input": {"command": "sleep 6"}}]}})))
+            .await;
+        let seen = through(&mut events, |event| matches!(event, Event::ItemStarted(_))).await;
+        assert!(
+            user_texts(&seen).is_empty(),
+            "the prompt's copy makes no event"
+        );
+        assert!(session.steers());
+
+        session.steer("and the docs").expect("stdin is open");
+        let sent = fake.receive().await.expect("the steered line");
+        assert_eq!(sent["message"], user("and the docs")["message"]);
+        let uuid = sent["uuid"].as_str().expect("a uuid");
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(&uuid[14..15], "4", "version 4: {uuid}");
+        assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"), "{uuid}");
+        assert_eq!(session.steering(), ["and the docs"]);
+        assert!(fake.silent().await, "nothing else is written");
+
+        fake.play(&line(&result(None))).await;
+        let ended = through(&mut events, is_completed).await;
+        assert!(
+            !ended.iter().any(|event| event.event == Event::TurnStarted),
+            "the steer opened no turn"
+        );
+        assert_eq!(session.steering(), ["and the docs"], "still in flight");
+        assert!(!session.steers(), "no turn is open");
+    }
+
+    /// Fact 1 and 2: the copy after a tool result is the message, drawn where
+    /// Claude read it, and a replay of the same journals draws it there too.
+    #[tokio::test]
+    async fn the_copy_of_a_steered_line_is_one_user_text_with_a_cursor() {
+        let (session, mut events, mut fake, mut out) = kept_and_open().await;
+        session.steer("and the docs").expect("stdin is open");
+        let sent = fake.receive().await.expect("the steered line");
+        let uuid = sent["uuid"].as_str().expect("a uuid").to_owned();
+        let rest = line(&json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": TOOL, "name": "Bash", "input": {"command": "sleep 6"}}]}}))
+            + &line(&json!({"type": "command_lifecycle", "command_uuid": uuid, "state": "queued"}))
+            + &line(
+                &json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": TOOL, "content": "done"}]}}),
+            )
+            + &line(&copy(&sent))
+            + &line(
+                &json!({"type": "command_lifecycle", "command_uuid": uuid, "state": "started"}),
+            )
+            + &line(&result(None));
+        fake.play(&rest).await;
+        out.push_str(&rest);
+        let live = through(&mut events, is_completed).await;
+        assert_eq!(
+            user_texts(&live),
+            [(
+                "and the docs".to_owned(),
+                format!("user:{RUN}:s:{uuid}"),
+                true
+            )]
+        );
+        let at = |wanted: fn(&Event) -> bool| live.iter().position(|event| wanted(&event.event));
+        assert!(
+            at(|event| matches!(event, Event::ItemCompleted(_)))
+                < at(|event| matches!(event, Event::ContentDelta(_))),
+            "after the tool result"
+        );
+        assert!(session.steering().is_empty(), "Claude read it");
+        assert_eq!(
+            live.iter()
+                .filter(|event| is_completed(&event.event))
+                .count(),
+            1
+        );
+
+        let input = line(&user("Run touch made.txt")) + &line(&sent);
+        let replayed = replay(THREAD, RUN, out.as_bytes(), input.as_bytes());
+        assert_eq!(
+            replayed.prompts,
+            ["Run touch made.txt"],
+            "a steer is no prompt"
+        );
+        assert!(!replayed.running());
+        let cursored = |events: &[ThreadEvent]| -> Vec<ThreadEvent> {
+            let events = events.iter().filter(|event| event.cursor.is_some());
+            events.cloned().collect()
+        };
+        // The helper already took the live `turn.started`.
+        assert_eq!(cursored(&replayed.events)[1..], cursored(&live));
+    }
+
+    /// Fact 4: a line Claude did not read before the turn's `result` gets a
+    /// turn of its own, which holds the message and is no prompt's turn.
+    #[tokio::test]
+    async fn a_line_the_turn_did_not_read_is_drawn_in_the_turn_claude_opens_for_it() {
+        let (session, mut events, mut fake, mut out) = kept_and_open().await;
+        session.steer("and the docs").expect("stdin is open");
+        let sent = fake.receive().await.expect("the steered line");
+        let rest =
+            line(&result(None)) + &line(&init()) + &line(&copy(&sent)) + &line(&result(None));
+        fake.play(&rest).await;
+        out.push_str(&rest);
+        let mut live = through(&mut events, is_completed).await;
+        live.extend(through(&mut events, is_completed).await);
+        assert_eq!(shape(&live), ["end", "turn", "prompt", "end"]);
+        assert!(session.steering().is_empty());
+        assert!(
+            fake.silent().await,
+            "the daemon wrote nothing for that turn"
+        );
+
+        // A later prompt keeps its own turn in a replay, after the steered line's.
+        let out = out + &line(&init());
+        let input = line(&user("first")) + &line(&sent) + &line(&user("next"));
+        let replayed = replay(THREAD, RUN, out.as_bytes(), input.as_bytes());
+        assert_eq!(
+            shape(&replayed.events),
+            [
+                "prompt", "turn", "end", "turn", "prompt", "end", "prompt", "turn"
+            ]
+        );
+        let texts = user_texts(&replayed.events);
+        assert_eq!(texts[1].0, "and the docs");
+        assert_eq!(
+            texts[2],
+            ("next".to_owned(), format!("user:{RUN}:2"), false)
+        );
+    }
+
+    /// Facts 5 and 6: Stop unsends each line in flight before the interrupt.
+    #[tokio::test]
+    async fn cancel_unsends_each_line_in_flight_before_the_interrupt() {
+        let (session, mut events, mut fake, _) = kept_and_open().await;
+        session.steer("one").expect("stdin is open");
+        session.steer("two").expect("stdin is open");
+        let one = fake.receive().await.expect("a line");
+        let two = fake.receive().await.expect("a line");
+
+        session.cancel();
+        assert!(
+            session.steering().is_empty(),
+            "nothing is in flight at once"
+        );
+        for sent in [&one, &two] {
+            let unsend = fake.receive().await.expect("an unsend");
+            assert_eq!(
+                unsend["request"],
+                json!({"subtype": "cancel_async_message", "message_uuid": sent["uuid"]})
+            );
+        }
+        assert_eq!(
+            fake.receive().await.expect("an interrupt")["request"]["subtype"],
+            "interrupt"
+        );
+
+        // Claude dropped the first and had read the second already.
+        let rest = line(
+            &json!({"type": "command_lifecycle", "command_uuid": one["uuid"], "state": "cancelled"}),
+        ) + &line(&copy(&two))
+            + &line(&result(None));
+        fake.play(&rest).await;
+        let ended = through(&mut events, is_completed).await;
+        let texts: Vec<String> = user_texts(&ended).into_iter().map(|text| text.0).collect();
+        assert_eq!(texts, ["two"], "a line Claude read is drawn, unsent or not");
+    }
+
+    /// The recorded run, as a daemon that adopts the keeper reads it.
+    #[tokio::test]
+    async fn a_replay_of_the_recorded_steers_rebuilds_what_is_in_flight() {
+        let prompt = "Run `sleep 4` twice.";
+        let sent = [
+            user(prompt),
+            steered_line(
+                "End your final answer with the word PINEAPPLE.",
+                READ_IN_TURN,
+            ),
+            steered_line("And also say MANGO.", UNSENT),
+            json!({"type": "control_request", "request_id": "yantra-unsend-1",
+                "request": {"subtype": "cancel_async_message", "message_uuid": UNSENT}}),
+            steered_line("Now say only the word KIWI.", READ_AFTER),
+        ];
+        let input: String = sent.iter().map(line).collect();
+        let all = replay(THREAD, RUN, STEER.as_bytes(), input.as_bytes());
+        assert!(!all.running());
+        assert_eq!(all.prompts, [prompt]);
+        assert_eq!(
+            shape(&all.events),
+            ["prompt", "turn", "prompt", "end", "turn", "prompt", "end"]
+        );
+        let texts = user_texts(&all.events);
+        assert_eq!(texts[1].1, format!("user:{RUN}:s:{READ_IN_TURN}"));
+        assert_eq!(texts[2].1, format!("user:{RUN}:s:{READ_AFTER}"));
+        let between = |from: usize, to: usize| -> usize {
+            let events = &all.events[from..to];
+            let ended = events
+                .iter()
+                .filter(|event| matches!(event.event, Event::ItemCompleted(_)));
+            ended.count()
+        };
+        let read = all
+            .events
+            .iter()
+            .position(|event| {
+                user_texts(std::slice::from_ref(event))
+                    .first()
+                    .is_some_and(|text| text.2)
+            })
+            .expect("the line read in the turn");
+        assert_eq!(between(0, read), 1, "after the first tool result");
+        assert_eq!(between(read, all.events.len()), 1, "and before the second");
+
+        // Cut before Claude read anything: one line is in flight, and one is unsent.
+        let cut: String = STEER
+            .lines()
+            .take(7)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let replayed = replay(THREAD, RUN, cut.as_bytes(), input.as_bytes());
+        assert!(replayed.running());
+        let (_from_claude, reader) = tokio::io::duplex(64);
+        let (writer, _to_claude) = tokio::io::duplex(1 << 16);
+        let said: Said = Box::pin(async { String::new() });
+        let (session, _events) = Session::resume(reader, writer, replayed, said);
+        assert_eq!(
+            session.steering(),
+            [
+                "End your final answer with the word PINEAPPLE.",
+                "Now say only the word KIWI."
+            ]
+        );
+        assert!(session.steers(), "this claude writes its lines back");
+    }
+
+    /// A process that ends keeps what it did not read, for the next keeper.
+    #[tokio::test]
+    async fn an_end_with_a_line_in_flight_keeps_it() {
+        let (session, mut events, mut fake, _) = kept_and_open().await;
+        session.steer("and the docs").expect("stdin is open");
+        fake.receive().await;
+        fake.play(&line(&result(None))).await;
+        through(&mut events, is_completed).await;
+        drop(fake);
+        assert!(events.recv().await.is_none(), "no turn was open");
+        assert_eq!(session.steering(), ["and the docs"]);
+        assert!(matches!(session.steer("more"), Err(Error::Ended)));
+        assert_eq!(session.steering(), ["and the docs"]);
+    }
+
+    #[tokio::test]
+    async fn the_interaction_is_plan_only_while_claude_runs_in_plan_mode() {
+        let (session, _events, _fake) = kept();
+        assert_eq!(session.interaction(), Interaction::Build);
+        let plan = Prompt {
+            interaction: Interaction::Plan,
+            ..build("plan it")
+        };
+        session.send_turn(&plan).expect("stdin is open");
+        assert_eq!(session.interaction(), Interaction::Plan);
     }
 }

@@ -345,6 +345,12 @@
   background: var(--md-sys-color-error);
 }
 
+/* Beside a Send, Queue is the second choice. */
+.composer-action[data-tone="tonal"] .composer-action__disc {
+  color: var(--md-sys-color-on-secondary-container);
+  background: var(--md-sys-color-secondary-container);
+}
+
 .composer-action:is(:disabled, [aria-disabled="true"]) .composer-action__disc {
   opacity: 1;
   color: color-mix(in srgb, var(--md-sys-color-on-surface) 38%, transparent);
