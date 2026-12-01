@@ -123,6 +123,8 @@ function defaults() {
     sshIdentity: contract.sshIdentity,
     // Y-536: the rooms yantrad holds in memory, by name. The `rooms` scenario fills it.
     rooms: {},
+    // Y-845: each guest link and visit, with the workspace and the thread it is to. The `guests` scenario fills it.
+    guests: [],
     // ADR-0044: GET /api/passkey. This browser is the first session.
     signedOut: false,
     devices: {
@@ -839,6 +841,37 @@ const routes = [
       if (!one) return [404, notFound(name)]
       if (thread !== THREAD) return [404, `the workspace has no thread ${thread}`]
       return [200, { machine: one.machine, session: `yantra-term-${name}-${thread}` }]
+    },
+  ],
+  // Y-845: guest.rs's three owner routes. The fixture cannot open a link, so a visit comes from the scenario.
+  [
+    'GET',
+    /^\/api\/workspaces\/([^/]+)\/threads\/([^/]+)\/guests$/,
+    (s, [name, thread]) => [
+      200,
+      s.guests
+        .filter((one) => one.workspace === name && one.thread === thread)
+        .map(({ id, opened, since, left }) => ({ id, opened, since, left })),
+    ],
+  ],
+  [
+    'POST',
+    /^\/api\/workspaces\/([^/]+)\/threads\/([^/]+)\/invite$/,
+    (s, [name, thread], sent) => {
+      if (![1, 4, 8].includes(sent.hours)) return [400, 'a guest link lasts 1, 4 or 8 hours']
+      if (!findWorkspace(s, name) || thread !== THREAD) return [404, `workspace ${name} has no thread ${thread}`]
+      const id = randomBytes(16).toString('hex')
+      s.guests.push({ workspace: name, thread, id, opened: false, since: 0, left: 1800 })
+      return [201, { ...contract.guestInvited, id }]
+    },
+  ],
+  [
+    'DELETE',
+    /^\/api\/guests\/([^/]+)$/,
+    (s, [id]) => {
+      if (!s.guests.some((one) => one.id === id)) return [404, 'no guest link or visit has that id']
+      s.guests = s.guests.filter((one) => one.id !== id)
+      return [204]
     },
   ],
   [
