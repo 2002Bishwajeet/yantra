@@ -602,7 +602,10 @@ impl Next {
 /// another prompt.
 fn joined(mut next: Vec<Next>) -> Option<Next> {
     let lent = next.iter().any(|next| next.lent);
-    let narrowest = next.iter().map(|next| next.mode).min_by_key(|mode| width(*mode));
+    let narrowest = next
+        .iter()
+        .map(|next| next.mode)
+        .min_by_key(|mode| width(*mode));
     let last = next.pop()?;
     let mut texts: Vec<String> = next.into_iter().map(|next| next.text).collect();
     texts.push(last.text);
@@ -10123,13 +10126,24 @@ mod tests {
         );
         assert_eq!(*lock(&script.modes), [PermissionMode::AutoAcceptEdits]);
         assert_eq!(*lock(&script.opened), 1);
-        assert_eq!(*lock(&script.checkpoints), 1, "checkpoint 0, as a tab's turn");
+        assert_eq!(
+            *lock(&script.checkpoints),
+            1,
+            "checkpoint 0, as a tab's turn"
+        );
         assert_eq!(*lock(&script.titled), ["fix the build"]);
-        let row = store.get("web", THREAD).await.expect("a read").expect("a row");
+        let row = store
+            .get("web", THREAD)
+            .await
+            .expect("a read")
+            .expect("a row");
         assert_eq!(row.opened_by.as_deref(), Some("biswa"));
         // The registry holds its keeper, so the owner's tab attaches to it as to any turn.
         assert_eq!(
-            script.registry.doing_in("web", THREAD).map(|doing| doing != Doing::Idle),
+            script
+                .registry
+                .doing_in("web", THREAD)
+                .map(|doing| doing != Doing::Idle),
             Some(true)
         );
     }
@@ -10246,9 +10260,16 @@ mod tests {
     async fn a_delegated_prompt_is_refused_in_the_daemons_own_words() {
         let lend_to = async |script: Script, thread: Option<&'static str>, prompt: &'static str| {
             let mode = PermissionMode::AutoAcceptEdits;
-            lend_on(Arc::new(script), "web", thread, "biswa", prompt.to_owned(), mode)
-                .await
-                .expect_err("refused")
+            lend_on(
+                Arc::new(script),
+                "web",
+                thread,
+                "biswa",
+                prompt.to_owned(),
+                mode,
+            )
+            .await
+            .expect_err("refused")
         };
 
         let blank = lend_to(Script::default(), None, "  ").await;

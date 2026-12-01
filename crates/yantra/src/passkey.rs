@@ -110,7 +110,14 @@ pub fn call(socket: &Path, method: &str, path: &str) -> Result<String, String> {
 /// take to start on a machine that is slow to answer.
 pub fn post(socket: &Path, path: &str, body: &Value) -> Result<String, String> {
     let body = body.to_string();
-    answered(request(socket, "POST", path, &[], Some(&body), START_WITHIN)?)
+    answered(request(
+        socket,
+        "POST",
+        path,
+        &[],
+        Some(&body),
+        START_WITHIN,
+    )?)
 }
 
 /// A turn that starts waits up to 60 s for its thread, and ssh takes its own time.
@@ -176,7 +183,10 @@ pub fn listed(body: &str) -> Result<String, String> {
 pub fn delegations(body: &str) -> Result<String, String> {
     let listed: Value =
         serde_json::from_str(body).map_err(|error| format!("yantrad sent no list: {error}"))?;
-    let rows = listed["delegations"].as_array().cloned().unwrap_or_default();
+    let rows = listed["delegations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     if rows.is_empty() {
         return Ok(
             "No account holds a delegation. The owner approves one in the dashboard: Settings, Delegations.\n"
@@ -218,7 +228,9 @@ pub fn delegations(body: &str) -> Result<String, String> {
 pub fn delegated(body: &str) -> Result<String, String> {
     let thread: Value =
         serde_json::from_str(body).map_err(|error| format!("yantrad sent no thread: {error}"))?;
-    let id = thread["thread"].as_str().ok_or("yantrad sent no thread id")?;
+    let id = thread["thread"]
+        .as_str()
+        .ok_or("yantrad sent no thread id")?;
     let mut out = format!(
         "thread:    {id}\nworkspace: {}\nstate:     {}\n",
         thread["workspace"].as_str().unwrap_or("?"),
@@ -343,18 +355,25 @@ mod tests {
 
     #[test]
     fn a_delegated_thread_prints_its_id_its_state_and_what_the_agent_said_last() {
-        let sent = delegated(r#"{"thread":"0a1b","workspace":"web","state":"running","queued":true,
-            "pull":null,"lastMessage":null}"#)
+        let sent = delegated(
+            r#"{"thread":"0a1b","workspace":"web","state":"running","queued":true,
+            "pull":null,"lastMessage":null}"#,
+        )
         .expect("a thread");
         assert_eq!(
             sent,
             "thread:    0a1b\nworkspace: web\nstate:     running\nThe prompt waits for the running turn to end.\n"
         );
 
-        let read = delegated(r#"{"thread":"0a1b","workspace":"web","state":"idle",
-            "pull":"https://github.com/o/r/pull/7","lastMessage":"Fixed in a.rs."}"#)
+        let read = delegated(
+            r#"{"thread":"0a1b","workspace":"web","state":"idle",
+            "pull":"https://github.com/o/r/pull/7","lastMessage":"Fixed in a.rs."}"#,
+        )
         .expect("a thread");
-        assert!(read.contains("pull:      https://github.com/o/r/pull/7\n\nFixed in a.rs.\n"), "{read}");
+        assert!(
+            read.contains("pull:      https://github.com/o/r/pull/7\n\nFixed in a.rs.\n"),
+            "{read}"
+        );
         assert!(delegated("{}").is_err(), "no thread id");
     }
 
@@ -404,9 +423,19 @@ mod tests {
 
         let heard: Value = serde_json::from_str(&said).expect("JSON");
         let head = heard["head"].as_str().expect("a head");
-        assert!(head.starts_with("POST /api/delegated/threads HTTP/1.1\r\n"), "{head}");
-        assert!(head.contains("Content-Type: application/json\r\n"), "{head}");
-        assert_eq!(heard["body"], body.to_string(), "a body in bytes, not characters");
+        assert!(
+            head.starts_with("POST /api/delegated/threads HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains("Content-Type: application/json\r\n"),
+            "{head}"
+        );
+        assert_eq!(
+            heard["body"],
+            body.to_string(),
+            "a body in bytes, not characters"
+        );
     }
 
     #[test]

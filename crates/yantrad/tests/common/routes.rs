@@ -65,7 +65,11 @@ pub const ROUTES: &[(&str, &str, Reach)] = &[
     ("DELETE", "/machines/{machine}/sessions/{session}", Closed),
     ("POST", "/machines/{machine}/probe", Closed),
     ("POST", "/machines/{machine}/dirs", Closed),
-    ("POST", "/workspaces/{name}/threads/{thread}/terminal", Closed),
+    (
+        "POST",
+        "/workspaces/{name}/threads/{thread}/terminal",
+        Closed,
+    ),
     ("POST", "/machines/{name}/readiness", Closed),
     ("POST", "/workspaces/{name}/up", Closed),
     ("POST", "/workspaces/{name}/down", Closed),
@@ -91,9 +95,17 @@ pub const ROUTES: &[(&str, &str, Reach)] = &[
     ("DELETE", "/machines/{machine}/threads/{thread}", Closed),
     ("POST", "/workspaces/{name}/threads/{thread}/pr", Closed),
     ("POST", "/workspaces/{name}/threads/{thread}/merge", Closed),
-    ("POST", "/workspaces/{name}/threads/{thread}/pending", Closed),
+    (
+        "POST",
+        "/workspaces/{name}/threads/{thread}/pending",
+        Closed,
+    ),
     ("DELETE", "/workspaces/{name}/threads/{thread}", Closed),
-    ("POST", "/workspaces/{name}/threads/{thread}/message", Closed),
+    (
+        "POST",
+        "/workspaces/{name}/threads/{thread}/message",
+        Closed,
+    ),
     ("POST", "/workspaces/{name}/threads/{thread}/commit", Closed),
     ("POST", "/workspaces/{name}/threads/{thread}/push", Closed),
     ("POST", "/machines/{machine}/install", Closed),
@@ -112,9 +124,17 @@ pub const ROUTES: &[(&str, &str, Reach)] = &[
     ("POST", "/rooms/{room}/messages", Closed),
     ("POST", "/rooms/{room}/resume", Closed),
     // terminal.rs
-    ("GET", "/machines/{machine}/install/{index}/terminal", Closed),
+    (
+        "GET",
+        "/machines/{machine}/install/{index}/terminal",
+        Closed,
+    ),
     ("GET", "/workspaces/{name}/terminal", Closed),
-    ("GET", "/machines/{machine}/sessions/{session}/terminal", Closed),
+    (
+        "GET",
+        "/machines/{machine}/sessions/{session}/terminal",
+        Closed,
+    ),
     ("GET", "/machines/{machine}/owner/terminal", Closed),
     // layout.rs
     ("GET", "/layout", Closed),

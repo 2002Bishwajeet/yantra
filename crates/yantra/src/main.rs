@@ -819,9 +819,7 @@ async fn main() -> ExitCode {
             }
             (Some(workspace), Some(issue), ..) => chat_new(&workspace, &issue).await,
             _ => {
-                eprintln!(
-                    "yantra: chat new takes a workspace with --issue or --prompt, or --home"
-                );
+                eprintln!("yantra: chat new takes a workspace with --issue or --prompt, or --home");
                 ExitCode::FAILURE
             }
         },
@@ -3951,14 +3949,19 @@ mod tests {
             Ok(Some(Command::Chat { action: ChatAction::Send { thread, prompt } }))
                 if thread == "0a1b" && prompt == "and the docs"
         ));
-        assert!(parse(&["chat", "send", "0a1b"]).is_err(), "a prompt is needed");
+        assert!(
+            parse(&["chat", "send", "0a1b"]).is_err(),
+            "a prompt is needed"
+        );
         assert!(matches!(
             parse(&["chat", "stop", "0a1b"]),
             Ok(Some(Command::Chat { action: ChatAction::Stop { thread } })) if thread == "0a1b"
         ));
         assert!(matches!(
             parse(&["delegation", "list"]),
-            Ok(Some(Command::Delegation { action: DelegationAction::List }))
+            Ok(Some(Command::Delegation {
+                action: DelegationAction::List
+            }))
         ));
         assert!(matches!(
             parse(&["delegation", "revoke", "biswa"]),

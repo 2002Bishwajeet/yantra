@@ -161,11 +161,7 @@ struct Saved {
     passkeys: Vec<Enrolled>,
     #[serde(default, rename = "session")]
     sessions: Vec<Session>,
-    #[serde(
-        default,
-        rename = "delegation",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, rename = "delegation", skip_serializing_if = "Vec::is_empty")]
     delegations: Vec<Delegation>,
 }
 

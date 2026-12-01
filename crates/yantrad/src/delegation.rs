@@ -486,10 +486,14 @@ async fn checked<I: Inventory + Clone + Send + Sync + 'static>(
 
 /// The GitHub repository `workspace` has now: the clone record, else its
 /// `origin` on the machine. `None` is a folder with neither.
-async fn repository(store: &Store, workspace: &workspace::Workspace) -> Result<Option<String>, Refused> {
+async fn repository(
+    store: &Store,
+    workspace: &workspace::Workspace,
+) -> Result<Option<String>, Refused> {
     let unreachable = |said: String| verb(StatusCode::SERVICE_UNAVAILABLE, said);
-    let machine = ssh::machine_at(&workspace.machine)
-        .ok_or_else(|| unreachable("this daemon has no directory for its ssh sockets".to_owned()))?;
+    let machine = ssh::machine_at(&workspace.machine).ok_or_else(|| {
+        unreachable("this daemon has no directory for its ssh sockets".to_owned())
+    })?;
     let ssh = ssh::Ssh::new(machine).map_err(|error| unreachable(chain(&error)))?;
     Ok(crate::bind::repository(store, workspace, &ssh).await)
 }
@@ -514,7 +518,9 @@ async fn approve_start<I: Inventory + Clone + Send + Sync + 'static>(
     let (uid, lent) = checked(&state, &terms).await?;
     let origin = crate::write::dashboard_origin(&state.authoriser, &state.fleet)
         .await
-        .ok_or_else(|| Refused::Unlooked("the hub does not know its MagicDNS name yet".to_owned()))?;
+        .ok_or_else(|| {
+            Refused::Unlooked("the hub does not know its MagicDNS name yet".to_owned())
+        })?;
     let passkeys = state.authoriser.passkeys();
     let relying = passkeys.relying(&origin).map_err(passkey::refused)?;
     let (ceremony, options) = passkeys
@@ -547,7 +553,9 @@ async fn approve_finish<I: Inventory + Clone + Send + Sync + 'static>(
     signed_in(&state, &from, &headers).await?;
     let origin = crate::write::dashboard_origin(&state.authoriser, &state.fleet)
         .await
-        .ok_or_else(|| Refused::Unlooked("the hub does not know its MagicDNS name yet".to_owned()))?;
+        .ok_or_else(|| {
+            Refused::Unlooked("the hub does not know its MagicDNS name yet".to_owned())
+        })?;
     let passkeys = state.authoriser.passkeys();
     let relying = passkeys.relying(&origin).map_err(passkey::refused)?;
     let made = passkeys
@@ -744,8 +752,8 @@ fn named<'a>(lent: &'a Delegation, name: &str) -> Result<&'a Lent, Refused> {
         .iter()
         .find(|scope| scope.name == name)
         .ok_or_else(|| outside(format!("the delegation does not name workspace {name}")))?;
-    let workspace = workspace::load(name)
-        .map_err(|_| outside(format!("workspace {name} no longer loads")))?;
+    let workspace =
+        workspace::load(name).map_err(|_| outside(format!("workspace {name} no longer loads")))?;
     if workspace.machine != scope.machine {
         return Err(changed(name));
     }
@@ -803,7 +811,11 @@ async fn own<I: Inventory + Clone + Send + Sync + 'static>(
         account: lent.account,
         mode: lent.mode,
         ends: lent.ends,
-        workspaces: lent.workspaces.into_iter().map(|scope| scope.name).collect(),
+        workspaces: lent
+            .workspaces
+            .into_iter()
+            .map(|scope| scope.name)
+            .collect(),
     }))
 }
 
@@ -861,7 +873,11 @@ async fn threads<I: Inventory + Clone + Send + Sync + 'static>(
         .opened_by(&lent.account)
         .await
         .map_err(|error| verb(StatusCode::INTERNAL_SERVER_ERROR, chain(&error)))?;
-    let named = |row: &Row| lent.workspaces.iter().any(|scope| scope.name == row.workspace);
+    let named = |row: &Row| {
+        lent.workspaces
+            .iter()
+            .any(|scope| scope.name == row.workspace)
+    };
     Ok(Json(
         rows.into_iter()
             .filter(named)
@@ -900,9 +916,9 @@ fn limited(limit: Limit) -> Refused {
         Limit::Running => format!(
             "the limit `running` is reached: a delegation runs {RUNNING} turns at one time. Wait for one to end, or stop one"
         ),
-        Limit::Daily => format!(
-            "the limit `daily` is reached: a delegation sends {DAILY} prompts in 24 hours"
-        ),
+        Limit::Daily => {
+            format!("the limit `daily` is reached: a delegation sends {DAILY} prompts in 24 hours")
+        }
     };
     verb(StatusCode::TOO_MANY_REQUESTS, said)
 }
@@ -949,7 +965,16 @@ async fn started(fleet: &Fleet, lent: &Delegation, bytes: &Bytes) -> Result<Sent
             (Some(opened.thread), text)
         }
     };
-    send(fleet, lent, reserved, &asked.workspace, thread, text, &asked.prompt).await
+    send(
+        fleet,
+        lent,
+        reserved,
+        &asked.workspace,
+        thread,
+        text,
+        &asked.prompt,
+    )
+    .await
 }
 
 /// The issue `named`, which must be in the workspace's own repository: the
@@ -1021,9 +1046,24 @@ async fn prompt<I: Inventory + Clone + Send + Sync + 'static>(
             .reserve(&lent.account, Some(&key), now())
             .map_err(limited)?;
         let (fleet, text) = (&state.fleet, asked.prompt.clone());
-        send(fleet, &lent, reserved, &row.workspace, Some(row.id), text, &asked.prompt).await
+        send(
+            fleet,
+            &lent,
+            reserved,
+            &row.workspace,
+            Some(row.id),
+            text,
+            &asked.prompt,
+        )
+        .await
     };
-    noted(&state.fleet.delegations, &lent.account, "steer", steered.await).map(Json)
+    noted(
+        &state.fleet.delegations,
+        &lent.account,
+        "steer",
+        steered.await,
+    )
+    .map(Json)
 }
 
 /// Sends `text` through the code a `turn` frame enters, then logs the use
@@ -1039,9 +1079,16 @@ async fn send(
     prompt: &str,
 ) -> Result<Sent, Refused> {
     let (chats, account) = (fleet.chats.clone(), lent.account.as_str());
-    let (thread, prompted) = chat::lend(chats, workspace, thread.as_deref(), account, text, lent.mode)
-        .await
-        .map_err(unsent)?;
+    let (thread, prompted) = chat::lend(
+        chats,
+        workspace,
+        thread.as_deref(),
+        account,
+        text,
+        lent.mode,
+    )
+    .await
+    .map_err(unsent)?;
     let action = match prompted {
         Prompted::Queued => "steer",
         Prompted::Started => "start",
@@ -1070,7 +1117,8 @@ async fn send(
     }
     let store = fleet.store.as_ref().ok_or_else(no_store)?;
     let row = store.get(workspace, &thread).await.ok().flatten();
-    let row = row.ok_or_else(|| verb(StatusCode::INTERNAL_SERVER_ERROR, "the thread has no row"))?;
+    let row =
+        row.ok_or_else(|| verb(StatusCode::INTERNAL_SERVER_ERROR, "the thread has no row"))?;
     Ok(Sent {
         thread: Thread::of(fleet, account, row),
         queued: prompted == Prompted::Queued,
@@ -1095,7 +1143,9 @@ async fn follow(fleet: Fleet, lent: Delegation, workspace: String, thread: Strin
             last_message: chat::last_reply(fleet.chats.clone(), &workspace, &thread)
                 .await
                 .unwrap_or_else(|said| {
-                    tracing::warn!("delegated thread {thread}: its last message was not read: {said}");
+                    tracing::warn!(
+                        "delegated thread {thread}: its last message was not read: {said}"
+                    );
                     None
                 }),
             pull: pull(&fleet, &lent, &workspace, &thread).await,
@@ -1129,7 +1179,9 @@ async fn pull(fleet: &Fleet, lent: &Delegation, name: &str, id: &str) -> Option<
     let workspace = workspace::load(name).ok()?;
     let ssh = ssh::Ssh::new(ssh::machine_at(&workspace.machine)?).ok()?;
     let listed = thread::listed(&ssh, &workspace).await.ok()?;
-    let found = listed.into_iter().find(|found| thread::name(&found.place) == id)?;
+    let found = listed
+        .into_iter()
+        .find(|found| thread::name(&found.place) == id)?;
     let (url, branch) = found.upstream?;
     let (owner, repo) = github::repo_of(&url)?;
     if !format!("{owner}/{repo}").eq_ignore_ascii_case(&scope.repo) {
@@ -1210,7 +1262,8 @@ async fn wait<I: Inventory + Clone + Send + Sync + 'static>(
     let row = noted(&state.fleet.delegations, &lent.account, "wait", row)?;
     let key = key(&row.workspace, &row.id);
     let (delegations, passkeys) = (&state.fleet.delegations, state.authoriser.passkeys());
-    if state.fleet.chats.turning(&row.workspace, &row.id) && delegations.adopt(&lent.account, &key) {
+    if state.fleet.chats.turning(&row.workspace, &row.id) && delegations.adopt(&lent.account, &key)
+    {
         let (fleet, workspace) = (state.fleet.clone(), row.workspace.clone());
         tokio::spawn(follow(fleet, lent.clone(), workspace, row.id.clone()));
     }
@@ -1253,7 +1306,9 @@ fn limit(query: Option<&str>) -> Result<Duration, String> {
             .and_then(|ms| ms.parse().ok())
             .map(|ms| Duration::from_millis(ms).min(delegate::WAIT_LIMIT))
             .ok_or_else(|| {
-                format!("a wait takes one `timeoutMs` in milliseconds and nothing else, not `{query}`")
+                format!(
+                    "a wait takes one `timeoutMs` in milliseconds and nothing else, not `{query}`"
+                )
             }),
     }
 }
@@ -1298,7 +1353,11 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
         }],
     };
     vec![
-        ("delegationTerms", "DelegationTerms", serde_json::json!(terms)),
+        (
+            "delegationTerms",
+            "DelegationTerms",
+            serde_json::json!(terms),
+        ),
         ("delegations", "Delegations", serde_json::json!(listed)),
     ]
 }
@@ -1328,14 +1387,22 @@ mod tests {
             let follows = pending.next().expect("reserved").keep(&key("web", thread));
             assert!(follows, "a thread that nothing follows yet");
         }
-        assert_eq!(reserve(None).err(), Some(Limit::Running), "two run, one starts");
+        assert_eq!(
+            reserve(None).err(),
+            Some(Limit::Running),
+            "two run, one starts"
+        );
         // A start that failed gives its place back.
         drop(pending);
         assert!(reserve(Some("web/c")).expect("a free place").keep("web/c"));
         assert_eq!(reserve(None).err(), Some(Limit::Running));
         // A steer to a thread that runs takes no place, and nothing new follows it.
         assert!(!reserve(Some("web/a")).expect("a steer").keep("web/a"));
-        assert_eq!(budget.lock()["biswa"].prompts.len(), 4, "a failed start does not count");
+        assert_eq!(
+            budget.lock()["biswa"].prompts.len(),
+            4,
+            "a failed start does not count"
+        );
     }
 
     #[test]
@@ -1348,9 +1415,18 @@ mod tests {
                 .keep("web/a");
         }
 
-        assert_eq!(budget.reserve("biswa", Some("web/a"), DAY - 1).err(), Some(Limit::Daily));
-        assert!(budget.reserve("karigar", None, 20).is_ok(), "a count for each account");
-        assert!(budget.reserve("biswa", Some("web/a"), DAY).is_ok(), "the first one is 24 hours old");
+        assert_eq!(
+            budget.reserve("biswa", Some("web/a"), DAY - 1).err(),
+            Some(Limit::Daily)
+        );
+        assert!(
+            budget.reserve("karigar", None, 20).is_ok(),
+            "a count for each account"
+        );
+        assert!(
+            budget.reserve("biswa", Some("web/a"), DAY).is_ok(),
+            "the first one is 24 hours old"
+        );
     }
 
     #[test]
@@ -1395,7 +1471,14 @@ mod tests {
     fn a_body_that_names_a_mode_a_model_a_harness_or_a_machine_is_a_400() {
         let good = Bytes::from_static(br#"{"workspace":"web","prompt":"hi","issue":"o/r#1"}"#);
         assert!(body::<Start>(&good).is_ok());
-        for field in ["mode", "model", "harness", "machine", "effort", "interaction"] {
+        for field in [
+            "mode",
+            "model",
+            "harness",
+            "machine",
+            "effort",
+            "interaction",
+        ] {
             for known in [r#""workspace":"web","prompt":"hi""#, r#""prompt":"hi""#] {
                 let bytes = Bytes::from(format!(r#"{{{known},"{field}":"x"}}"#));
                 let refused = if known.contains("workspace") {
@@ -1418,7 +1501,10 @@ mod tests {
             _ => None,
         };
         assert_eq!(status(&"x".repeat(PROMPT_LIMIT)), None);
-        assert_eq!(status(&"x".repeat(PROMPT_LIMIT + 1)), Some(StatusCode::PAYLOAD_TOO_LARGE));
+        assert_eq!(
+            status(&"x".repeat(PROMPT_LIMIT + 1)),
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
         assert_eq!(status(" \n"), Some(StatusCode::BAD_REQUEST));
     }
 
@@ -1543,11 +1629,21 @@ mod tests {
             (status, String::from_utf8_lossy(&bytes).into_owned())
         }
 
-        async fn as_delegate(&self, method: &str, path: &str, body: Option<&str>) -> (StatusCode, String) {
+        async fn as_delegate(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<&str>,
+        ) -> (StatusCode, String) {
             self.send(self.delegate, method, path, false, body).await
         }
 
-        async fn as_owner(&self, method: &str, path: &str, body: Option<&str>) -> (StatusCode, String) {
+        async fn as_owner(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<&str>,
+        ) -> (StatusCode, String) {
             self.send(Self::phone(), method, path, true, body).await
         }
     }
@@ -1563,7 +1659,10 @@ mod tests {
         assert_eq!(own["account"], hub.account.as_str());
         assert_eq!(own["workspaces"], serde_json::json!(["web"]));
         assert_eq!(own["mode"], "auto-accept-edits");
-        assert!(!said.contains("g14") && !said.contains("owner/web"), "{said}");
+        assert!(
+            !said.contains("g14") && !said.contains("owner/web"),
+            "{said}"
+        );
 
         let (status, said) = hub.as_delegate("GET", "/delegated/threads", None).await;
         assert_eq!((status, said.as_str()), (StatusCode::OK, "[]"));
@@ -1580,7 +1679,10 @@ mod tests {
     #[tokio::test]
     async fn a_start_outside_the_scope_or_with_a_field_of_the_daemons_is_refused() {
         let hub = hub();
-        let start = async |body: &str| hub.as_delegate("POST", "/delegated/threads", Some(body)).await;
+        let start = async |body: &str| {
+            hub.as_delegate("POST", "/delegated/threads", Some(body))
+                .await
+        };
 
         let (status, said) = start(r#"{"workspace":"infra","prompt":"hi"}"#).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
@@ -1593,20 +1695,33 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {said}");
         }
 
-        let long = format!(r#"{{"workspace":"web","prompt":"{}"}}"#, "x".repeat(PROMPT_LIMIT + 1));
+        let long = format!(
+            r#"{{"workspace":"web","prompt":"{}"}}"#,
+            "x".repeat(PROMPT_LIMIT + 1)
+        );
         assert_eq!(start(&long).await.0, StatusCode::PAYLOAD_TOO_LARGE);
-        let huge = format!(r#"{{"workspace":"web","prompt":"{}"}}"#, "x".repeat(BODY_LIMIT));
+        let huge = format!(
+            r#"{{"workspace":"web","prompt":"{}"}}"#,
+            "x".repeat(BODY_LIMIT)
+        );
         assert_eq!(start(&huge).await.0, StatusCode::PAYLOAD_TOO_LARGE);
 
         // The owner sees what was refused, and no prompt.
         let (status, said) = hub.as_owner("GET", "/delegations", None).await;
         assert_eq!(status, StatusCode::OK, "{said}");
         let listed: serde_json::Value = serde_json::from_str(&said).expect("JSON");
-        let refused = listed["delegations"][0]["refused"].as_array().expect("a list");
+        let refused = listed["delegations"][0]["refused"]
+            .as_array()
+            .expect("a list");
         assert_eq!(refused.len(), 6, "{said}");
         assert!(refused.iter().all(|refusal| refusal["action"] == "start"));
         assert_eq!(refused[5]["status"], 403);
-        assert!(listed["delegations"][0]["uses"].as_array().expect("a list").is_empty());
+        assert!(
+            listed["delegations"][0]["uses"]
+                .as_array()
+                .expect("a list")
+                .is_empty()
+        );
     }
 
     /// Decision 7: a thread the owner opened, a thread of another account and
@@ -1657,14 +1772,18 @@ mod tests {
         let reader = format!("{}={reader}", passkey::COOKIE);
 
         let start = "/delegations/approve/start";
-        let (status, said) = hub.send(socket_owner, "POST", start, false, Some(&terms)).await;
+        let (status, said) = hub
+            .send(socket_owner, "POST", start, false, Some(&terms))
+            .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
         assert!(said.contains("with a passkey tap"), "{said}");
         for path in [start, "/delegations/approve/finish"] {
             let (status, _) = hub.as_delegate("POST", path, Some(&terms)).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
 
-            let (status, _) = hub.send(Hub::phone(), "POST", path, false, Some(&terms)).await;
+            let (status, _) = hub
+                .send(Hub::phone(), "POST", path, false, Some(&terms))
+                .await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: no cookie");
         }
         let mut read_only = hub;
@@ -1683,7 +1802,8 @@ mod tests {
         let hub = hub();
         let start = async |terms: serde_json::Value| {
             let body = terms.to_string();
-            hub.as_owner("POST", "/delegations/approve/start", Some(&body)).await
+            hub.as_owner("POST", "/delegations/approve/start", Some(&body))
+                .await
         };
         let terms = |account: &str, workspaces: &[&str], days: u64| {
             serde_json::json!({"account": account, "workspaces": workspaces, "days": days,
@@ -1691,12 +1811,36 @@ mod tests {
         };
 
         for (asked, status, word) in [
-            (terms("nobody", &["web"], 2), StatusCode::BAD_REQUEST, "1, 7 or 30"),
-            (terms("nobody", &[], 7), StatusCode::BAD_REQUEST, "at least one"),
-            (terms("nobody", &["*"], 7), StatusCode::BAD_REQUEST, "no wildcard"),
-            (terms("nobody", &["web", "web"], 7), StatusCode::BAD_REQUEST, "once"),
-            (terms("no-such-account-here", &["web"], 7), StatusCode::NOT_FOUND, "no account"),
-            (terms("root", &["web"], 7), StatusCode::BAD_REQUEST, "root holds every right"),
+            (
+                terms("nobody", &["web"], 2),
+                StatusCode::BAD_REQUEST,
+                "1, 7 or 30",
+            ),
+            (
+                terms("nobody", &[], 7),
+                StatusCode::BAD_REQUEST,
+                "at least one",
+            ),
+            (
+                terms("nobody", &["*"], 7),
+                StatusCode::BAD_REQUEST,
+                "no wildcard",
+            ),
+            (
+                terms("nobody", &["web", "web"], 7),
+                StatusCode::BAD_REQUEST,
+                "once",
+            ),
+            (
+                terms("no-such-account-here", &["web"], 7),
+                StatusCode::NOT_FOUND,
+                "no account",
+            ),
+            (
+                terms("root", &["web"], 7),
+                StatusCode::BAD_REQUEST,
+                "root holds every right",
+            ),
         ] {
             let (answered, said) = start(asked.clone()).await;
             assert_eq!(answered, status, "{asked}: {said}");
@@ -1714,8 +1858,13 @@ mod tests {
         let hub = hub();
         let store = hub.fleet.store.clone().expect("a store");
         let path = format!("/delegations/{}", hub.account);
-        assert_eq!(hub.as_delegate("DELETE", &path, None).await.0, StatusCode::FORBIDDEN);
-        hub.fleet.delegations.refuse(&hub.account, "start", StatusCode::FORBIDDEN, "no");
+        assert_eq!(
+            hub.as_delegate("DELETE", &path, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        hub.fleet
+            .delegations
+            .refuse(&hub.account, "start", StatusCode::FORBIDDEN, "no");
 
         // A wait on a thread whose delegated turn runs. The workspace file is
         // not there, so the wait is built from its parts.
@@ -1749,8 +1898,14 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
         assert!(said.contains("Settings, Delegations"), "{said}");
         assert!(hub.passkeys.delegations().is_empty());
-        assert!(hub.fleet.delegations.history(&hub.account).1.is_empty(), "its memory goes too");
-        assert_eq!(hub.as_owner("DELETE", &path, None).await.0, StatusCode::NOT_FOUND);
+        assert!(
+            hub.fleet.delegations.history(&hub.account).1.is_empty(),
+            "its memory goes too"
+        );
+        assert_eq!(
+            hub.as_owner("DELETE", &path, None).await.0,
+            StatusCode::NOT_FOUND
+        );
         // The thread stays.
         assert!(store.get("web", "mine").await.expect("a read").is_some());
     }

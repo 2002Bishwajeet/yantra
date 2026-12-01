@@ -1291,15 +1291,24 @@ mod tests {
         };
         let own = move || async move {
             if lent {
-                (StatusCode::OK, r#"{"account":"biswa","workspaces":["web"]}"#.to_owned())
+                (
+                    StatusCode::OK,
+                    r#"{"account":"biswa","workspaces":["web"]}"#.to_owned(),
+                )
             } else {
-                (StatusCode::FORBIDDEN, "these routes serve an account that holds a delegation".to_owned())
+                (
+                    StatusCode::FORBIDDEN,
+                    "these routes serve an account that holds a delegation".to_owned(),
+                )
             }
         };
-        let app = Router::new()
-            .route("/api/delegated", get(own))
-            .fallback(axum::routing::get(heard("GET")).post(heard("POST")).delete(heard("DELETE")));
-        let path = std::env::temp_dir().join(format!("yantra-mcp-{label}-{}.sock", std::process::id()));
+        let app = Router::new().route("/api/delegated", get(own)).fallback(
+            axum::routing::get(heard("GET"))
+                .post(heard("POST"))
+                .delete(heard("DELETE")),
+        );
+        let path =
+            std::env::temp_dir().join(format!("yantra-mcp-{label}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = tokio::net::UnixListener::bind(&path).expect("a socket");
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1333,28 +1342,65 @@ mod tests {
         let call = async |name: &str, arguments: Value| {
             let (result, heard) = on_socket(socket.clone(), name, arguments).await;
             assert_eq!(result["isError"], false, "{name}: {result}");
-            (heard["method"].as_str().map(str::to_owned), heard["path"].clone(), heard["body"].clone())
+            (
+                heard["method"].as_str().map(str::to_owned),
+                heard["path"].clone(),
+                heard["body"].clone(),
+            )
         };
         let post = Some("POST".to_owned());
         let get = Some("GET".to_owned());
 
-        let (method, path, body) = call("start_task", json!({"workspace": "web", "prompt": "fix it"})).await;
-        assert_eq!((method, path), (post.clone(), json!("/api/delegated/threads")));
-        assert_eq!(body, json!({"workspace": "web", "prompt": "fix it", "issue": null}));
-        let (_, _, body) = call("start_task", json!({"workspace": "web", "prompt": "fix it", "issue": "o/r#7"})).await;
+        let (method, path, body) = call(
+            "start_task",
+            json!({"workspace": "web", "prompt": "fix it"}),
+        )
+        .await;
+        assert_eq!(
+            (method, path),
+            (post.clone(), json!("/api/delegated/threads"))
+        );
+        assert_eq!(
+            body,
+            json!({"workspace": "web", "prompt": "fix it", "issue": null})
+        );
+        let (_, _, body) = call(
+            "start_task",
+            json!({"workspace": "web", "prompt": "fix it", "issue": "o/r#7"}),
+        )
+        .await;
         assert_eq!(body["issue"], "o/r#7");
 
         let (method, path, _) = call("task_status", json!({"id": "0a1b"})).await;
-        assert_eq!((method, path), (get.clone(), json!("/api/delegated/threads/0a1b")));
+        assert_eq!(
+            (method, path),
+            (get.clone(), json!("/api/delegated/threads/0a1b"))
+        );
         let (method, path, _) = call("list_tasks", json!({})).await;
-        assert_eq!((method, path), (get.clone(), json!("/api/delegated/threads")));
-        let (method, path, body) = call("steer_task", json!({"id": "0a1b", "prompt": "and the docs"})).await;
-        assert_eq!((method, path), (post.clone(), json!("/api/delegated/threads/0a1b/prompt")));
+        assert_eq!(
+            (method, path),
+            (get.clone(), json!("/api/delegated/threads"))
+        );
+        let (method, path, body) = call(
+            "steer_task",
+            json!({"id": "0a1b", "prompt": "and the docs"}),
+        )
+        .await;
+        assert_eq!(
+            (method, path),
+            (post.clone(), json!("/api/delegated/threads/0a1b/prompt"))
+        );
         assert_eq!(body, json!({"prompt": "and the docs"}));
         let (method, path, _) = call("wait_task", json!({"id": "0a1b", "timeoutMs": 250})).await;
-        assert_eq!((method, path), (get, json!("/api/delegated/threads/0a1b/wait?timeoutMs=250")));
+        assert_eq!(
+            (method, path),
+            (get, json!("/api/delegated/threads/0a1b/wait?timeoutMs=250"))
+        );
         let (method, path, _) = call("cancel_task", json!({"id": "0a1b"})).await;
-        assert_eq!((method, path), (post, json!("/api/delegated/threads/0a1b/stop")));
+        assert_eq!(
+            (method, path),
+            (post, json!("/api/delegated/threads/0a1b/stop"))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1365,7 +1411,8 @@ mod tests {
             move || {
                 let mut output = Vec::new();
                 let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
-                serve_through(&Daemon::on(&socket), input.as_bytes(), &mut output).expect("stdin ends");
+                serve_through(&Daemon::on(&socket), input.as_bytes(), &mut output)
+                    .expect("stdin ends");
                 serde_json::from_slice::<Value>(&output).expect("one JSON line")
             }
         })
@@ -1379,7 +1426,14 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["start_task", "task_status", "list_tasks", "steer_task", "wait_task", "cancel_task"]
+            [
+                "start_task",
+                "task_status",
+                "list_tasks",
+                "steer_task",
+                "wait_task",
+                "cancel_task"
+            ]
         );
         let start = &listed["result"]["tools"][0]["inputSchema"];
         assert_eq!(start["required"], json!(["workspace", "prompt"]));
@@ -1387,13 +1441,23 @@ mod tests {
             assert!(start["properties"].get(field).is_none(), "{field}");
         }
 
-        for (name, arguments) in [("remove_task", json!({"id": "0a1b"})), ("room_info", json!({}))] {
+        for (name, arguments) in [
+            ("remove_task", json!({"id": "0a1b"})),
+            ("room_info", json!({})),
+        ] {
             let (result, _) = on_socket(socket.clone(), name, arguments).await;
             assert_eq!(result["isError"], true, "{name}: {result}");
-            assert!(text(&result).contains("a delegation has no tool"), "{result}");
+            assert!(
+                text(&result).contains("a delegation has no tool"),
+                "{result}"
+            );
         }
-        let (result, _) = on_socket(socket.clone(), "start_task", json!({"workspace": "web"})).await;
-        assert!(result.is_null(), "a call with no prompt is malformed, not sent");
+        let (result, _) =
+            on_socket(socket.clone(), "start_task", json!({"workspace": "web"})).await;
+        assert!(
+            result.is_null(),
+            "a call with no prompt is malformed, not sent"
+        );
     }
 
     /// The owner's account on the socket holds no delegation, so its tools
@@ -1402,7 +1466,8 @@ mod tests {
     async fn the_socket_with_no_delegation_serves_the_task_tools() {
         let socket = fake_socket("owner", false).await;
 
-        let (result, heard) = on_socket(socket.clone(), "task_status", json!({"id": "ab12cd34"})).await;
+        let (result, heard) =
+            on_socket(socket.clone(), "task_status", json!({"id": "ab12cd34"})).await;
         assert_eq!(result["isError"], false, "{result}");
         assert_eq!(heard["path"], "/api/tasks/ab12cd34");
 

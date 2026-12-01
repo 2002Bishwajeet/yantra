@@ -949,7 +949,10 @@ pub(crate) mod tests {
             .bind("web", "a", "m", &a.branch, &a.worktree, "o/r")
             .await
             .expect("bound");
-        store.adopt(vec![live("owner", None, None)]).await.expect("adopted");
+        store
+            .adopt(vec![live("owner", None, None)])
+            .await
+            .expect("adopted");
 
         let put = |id: &'static str, at: &Place, account: &'static str| {
             let (branch, worktree) = (at.branch.clone(), at.worktree.clone());
@@ -965,9 +968,14 @@ pub(crate) mod tests {
         put("a", &a, "karigar").await;
         put("b", &b, "biswa").await;
 
-        let get = async |id: &'static str| store.get("web", id).await.expect("a read").expect("a row");
+        let get =
+            async |id: &'static str| store.get("web", id).await.expect("a read").expect("a row");
         assert_eq!(get("a").await.opened_by.as_deref(), Some("biswa"));
-        assert_eq!(get("a").await.repo.as_deref(), Some("o/r"), "the binding stays");
+        assert_eq!(
+            get("a").await.repo.as_deref(),
+            Some("o/r"),
+            "the binding stays"
+        );
         assert_eq!(get("b").await.opened_by.as_deref(), Some("biswa"));
         assert_eq!(get("owner").await.opened_by, None);
         let mine: Vec<String> = store

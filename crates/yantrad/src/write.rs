@@ -827,8 +827,7 @@ async fn passes<I: Inventory>(
         // Denied by default: a new route is closed to a delegate until
         // `delegate_may` names it. No upgrade is on that list.
         Who::Delegate { delegation, .. }
-            if !delegate_may(method, path)
-                || headers.contains_key(axum::http::header::UPGRADE) =>
+            if !delegate_may(method, path) || headers.contains_key(axum::http::header::UPGRADE) =>
         {
             gate.fleet.delegations.refuse(
                 &delegation.account,
@@ -5426,8 +5425,14 @@ mod tests {
         let who = identify(&authoriser, &peer, &none).await;
         assert!(matches!(who, Ok(Who::Delegate { .. })), "{who:?}");
         for (check, refused) in [
-            ("allowed", allowed(&authoriser, &peer, &none).await.map(drop)),
-            ("reading", reading(&authoriser, &peer, &none).await.map(drop)),
+            (
+                "allowed",
+                allowed(&authoriser, &peer, &none).await.map(drop),
+            ),
+            (
+                "reading",
+                reading(&authoriser, &peer, &none).await.map(drop),
+            ),
             (
                 "allowed_socket",
                 allowed_socket(&authoriser, &peer, &none).await.map(drop),
@@ -5455,7 +5460,11 @@ mod tests {
             let gate = &gate;
             async move { passes(gate, &method, path, &headers, Some(peer)).await }
         };
-        assert!(through(Method::GET, "/delegated", none.clone()).await.is_ok());
+        assert!(
+            through(Method::GET, "/delegated", none.clone())
+                .await
+                .is_ok()
+        );
         assert!(
             through(Method::POST, "/delegated/threads", none.clone())
                 .await
@@ -5474,9 +5483,15 @@ mod tests {
             );
         }
         let mut upgrade = HeaderMap::new();
-        upgrade.insert(axum::http::header::UPGRADE, "websocket".parse().expect("ASCII"));
+        upgrade.insert(
+            axum::http::header::UPGRADE,
+            "websocket".parse().expect("ASCII"),
+        );
         let refused = through(Method::GET, "/delegated", upgrade).await;
-        assert!(matches!(refused, Err(Refused::DelegateScope)), "{refused:?}");
+        assert!(
+            matches!(refused, Err(Refused::DelegateScope)),
+            "{refused:?}"
+        );
     }
 
     /// ADR-0049 decision 2: an account that holds more than a delegation
@@ -5490,12 +5505,11 @@ mod tests {
             .expect("this account has a name")
             .name;
         let authoriser = on_this_machine(mine(1));
-        let status = |authoriser: &Authoriser<Fake>, account: &str| {
-            match authoriser.delegable(account) {
+        let status =
+            |authoriser: &Authoriser<Fake>, account: &str| match authoriser.delegable(account) {
                 Ok(_) => None,
                 Err(refused) => Some(refused.into_response().status()),
-            }
-        };
+            };
 
         assert_eq!(authoriser.delegable(&name).ok(), Some(uid));
         assert_eq!(status(&authoriser, "root"), Some(StatusCode::BAD_REQUEST));
@@ -5550,10 +5564,12 @@ mod tests {
                 };
                 let handlers = &call[call.find(',').expect("a path and its handlers")..];
                 for method in ["get", "post", "put", "patch", "delete"] {
-                    let names = handlers.match_indices(&format!("{method}(")).any(|(at, _)| {
-                        let before = handlers[..at].chars().next_back();
-                        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
-                    });
+                    let names = handlers
+                        .match_indices(&format!("{method}("))
+                        .any(|(at, _)| {
+                            let before = handlers[..at].chars().next_back();
+                            !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                        });
                     if names {
                         found.push((method.to_uppercase(), path.to_owned()));
                     }
@@ -5600,8 +5616,17 @@ mod tests {
             );
         }
         // `Open` is the gate's own short list, less the step that asks `allowed`.
-        let open: Vec<_> = ROUTES.iter().filter(|route| route.2 == Reach::Open).collect();
-        assert_eq!(open, [&("GET", "/about", Reach::Open), &("POST", "/join", Reach::Open)]);
+        let open: Vec<_> = ROUTES
+            .iter()
+            .filter(|route| route.2 == Reach::Open)
+            .collect();
+        assert_eq!(
+            open,
+            [
+                &("GET", "/about", Reach::Open),
+                &("POST", "/join", Reach::Open)
+            ]
+        );
     }
 
     #[test]
@@ -5808,7 +5833,11 @@ mod tests {
         assert_eq!(direct.into_response().status(), StatusCode::FORBIDDEN);
 
         let karigar = authoriser
-            .judge(&Hop::Other("karigar".to_owned(), KARIGAR), &HeaderMap::new(), true)
+            .judge(
+                &Hop::Other("karigar".to_owned(), KARIGAR),
+                &HeaderMap::new(),
+                true,
+            )
             .await
             .expect_err("another account on the socket");
         assert!(matches!(karigar, Refused::Account(Some(_))), "{karigar:?}");
@@ -6170,7 +6199,12 @@ mod tests {
             "a primary gid is membership too"
         );
         assert_eq!(
-            classify("karigar".to_owned(), KARIGAR, Gid::from_raw(1001), Some(&group)),
+            classify(
+                "karigar".to_owned(),
+                KARIGAR,
+                Gid::from_raw(1001),
+                Some(&group)
+            ),
             Hop::Other("karigar".to_owned(), KARIGAR)
         );
         assert_eq!(
