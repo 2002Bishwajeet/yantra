@@ -299,6 +299,23 @@ async fn no_path_lists_the_machines_own_home() -> Result<()> {
     Ok(())
 }
 
+/// #930: a `~/…` lists and makes under the machine's home, as `clone --into`
+/// reads it, and the listing answers the absolute path.
+#[tokio::test]
+async fn a_path_under_home_is_completed_by_the_machine() -> Result<()> {
+    let Some((_fixture, ssh)) = lab("dirs-tilde").await? else {
+        return Ok(());
+    };
+    ssh.exec("mkdir -p ~/Github").await?;
+
+    let listing = dirs::list_on(&ssh, "fixture", Some("~/Github")).await?;
+    assert_eq!(listing.path, format!("/home/{USER}/Github"));
+
+    let made = dirs::make_on(&ssh, "fixture", Some("~/Github"), "made").await?;
+    assert!(named(&made, "made").is_some(), "{made:?}");
+    Ok(())
+}
+
 /// R-23: a machine that could not be asked is not a machine with no
 /// directories, and the diagnosis travels so the operator knows which it was.
 #[tokio::test]
