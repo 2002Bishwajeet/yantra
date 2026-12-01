@@ -3,6 +3,7 @@ import { cleanup, fireEvent, screen, within } from '@testing-library/react'
 import type { Harness } from '@/api/thread'
 import type { Target } from '@/api/socket'
 import { renderInApp } from '@/test/inApp'
+import { RunAsOwner } from './RunAsOwner'
 import type { Tool } from './timeline'
 import { WorkLog } from './WorkLog'
 
@@ -48,7 +49,7 @@ async function draw(title: string, harness: Harness = 'claude', machine = 'pi') 
   await renderInApp(
     <WorkLog
       harness={harness}
-      machine={machine}
+      owner={(sudo) => <RunAsOwner machine={machine} sudo={sudo} />}
       said={() => null}
       work={{ kind: 'work', id: 'work:1', turn: 1, items: [tool(title)], label: 'Worked', state: 'running', calls: 1 }}
     />,

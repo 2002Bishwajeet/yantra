@@ -38,15 +38,12 @@ import { useImages } from '@/composer/useImages'
 import { Button } from '@/m3/button/Button'
 import { Copyable } from '@/m3/copyable/Copyable'
 import { ErrorSurface } from '@/m3/error-surface/ErrorSurface'
-import { Disclosure } from '@/m3/disclosure/Disclosure'
 import { EmptyState } from '@/m3/empty-state/EmptyState'
-import { Eyebrow } from '@/m3/text/Text'
 import { BackgroundWork } from './BackgroundWork'
 import { appendToDraft } from './diff/comment'
 import { branchData, type DiffState } from './diff/data'
 import { DiffSheet } from './diff/DiffSheet'
 import { useEditors } from './diff/useEditors'
-import { ChatMarkdown } from './markdown/ChatMarkdown'
 import { ChatHeader } from './ChatHeader'
 import { HarnessPicker } from './HarnessPicker'
 import {
@@ -64,39 +61,15 @@ import {
 import { PendingApproval } from './PendingApproval'
 import { PendingQuestion } from './PendingQuestion'
 import { PlanToggle } from './PlanToggle'
+import { RunAsOwner } from './RunAsOwner'
+import { Said } from './Said'
 import { TerminalDrawer } from './TerminalDrawer'
-import type { Message, Timeline } from './timeline'
+import type { Timeline } from './timeline'
 import { TurnDiff } from './TurnDiff'
 import { TurnSettings } from './TurnSettings'
 import { useChat } from './useChat'
 import { WorkLog } from './WorkLog'
 import { workRows } from './workLog.logic'
-
-function Said(props: { message: Message; agent: string; machine: string; worktree: string | null }) {
-  const { message, agent, machine, worktree } = props
-  if (message.who === 'thinking') {
-    return (
-      <Disclosure className="chat__thinking" summary="Thinking" variant="quiet">
-        <p>{message.text}</p>
-      </Disclosure>
-    )
-  }
-  return (
-    <article className="turn" data-who={message.who}>
-      <header className="turn__head">
-        <Eyebrow>{message.who === 'agent' ? agent : message.who}</Eyebrow>
-      </header>
-      {message.who === 'you' ? (
-        <p className="turn__text">{message.text}</p>
-      ) : (
-        // ADR-0026 decision 4: GFM, sanitised, and no raw HTML is parsed.
-        <div className="turn__text chat__markdown">
-          <ChatMarkdown machine={machine} text={message.text} worktree={worktree} />
-        </div>
-      )}
-    </article>
-  )
-}
 
 /** What the polite region says: only a change in the turn's state. */
 function status(timeline: Timeline, harness: Harness | null): string {
@@ -509,7 +482,7 @@ export function Chat(props: ChatProps) {
             <WorkLog
               harness={harness}
               key={row.id}
-              machine={machine}
+              owner={(sudo) => <RunAsOwner machine={machine} sudo={sudo} />}
               said={(message) => (
                 <Said agent={agent} machine={machine} message={message} worktree={editors.worktree} />
               )}

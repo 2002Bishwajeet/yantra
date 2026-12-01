@@ -893,3 +893,7 @@ export type Guest = { id: string; opened: boolean; since: number; left: number }
 /** The body of `POST /api/guest/join`: the code from `/join/<code>`. The
  *  answer is a 204 with the guest cookie. A `GET` never opens a link. */
 export type GuestJoin = { code: string }
+
+/** `GET /api/guest/visit` (decision 4): all a guest reads of the thread
+ *  besides its timeline. No title is a thread that has none yet. */
+export type GuestVisit = { title: string | null }

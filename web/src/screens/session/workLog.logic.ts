@@ -26,15 +26,17 @@ export function formatWorked(ms: number): string {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }
 
-function labelOf(ended: Timeline['worked'][number] | undefined, running: boolean): string {
+function labelOf(ended: Timeline['worked'][number] | undefined, running: boolean, own: boolean): string {
   if (!ended) return running ? 'Working' : 'Worked'
   const time = ended.durationMs === undefined ? null : formatWorked(ended.durationMs)
+  if (ended.state === 'cancelled' && !own) return time ? `Stopped after ${time}` : 'Stopped'
   if (ended.state === 'cancelled') return time ? `You stopped after ${time}` : 'You stopped this response'
   return time ? `Worked for ${time}` : 'Worked'
 }
 
-/** Folds each turn's calls, thinking and intermediate replies into one row, where the first of them was. */
-export function workRows(timeline: Pick<Timeline, 'entries' | 'worked' | 'turns' | 'turn'>): Row[] {
+/** Folds each turn's calls, thinking and intermediate replies into one row, where the first of them was.
+ *  `own` is false for a reader who did not send the turns, so no label says "You". */
+export function workRows(timeline: Pick<Timeline, 'entries' | 'worked' | 'turns' | 'turn'>, own = true): Row[] {
   const { entries, worked, turns } = timeline
   const lastAnswer = new Map<number, number>()
   entries.forEach((one, at) => {
@@ -60,7 +62,7 @@ export function workRows(timeline: Pick<Timeline, 'entries' | 'worked' | 'turns'
         id: `work:${entry.turn}`,
         turn: entry.turn,
         items: [],
-        label: labelOf(ended, running),
+        label: labelOf(ended, running, own),
         state: running ? 'running' : ended?.state === 'failed' ? 'failed' : 'done',
         calls: 0,
       }

@@ -42,7 +42,7 @@ export const REFUSED = 'yantrad refused this device'
  *  answers an empty body, a gateway answers HTML. **No sentence means the
  *  daemon was never reached**, which is not a refusal to describe. */
 const GATEWAY = new Set([502, 503, 504])
-const fromProxy = (status: number, words: string) =>
+export const fromProxy = (status: number, words: string) =>
   GATEWAY.has(status) &&
   (words.trim() === '' ||
     words.trimStart().startsWith('<') ||

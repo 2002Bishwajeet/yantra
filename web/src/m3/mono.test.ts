@@ -28,6 +28,7 @@ const ALLOWED = new Set([
   'screens/setup/Setup.tsx',
   'screens/settings/About.tsx',
   'screens/settings/RestartNow.tsx',
+  'multiplayer/Guest.tsx',
 ])
 
 const NUMBER_CALLS = /\b(ago|elapsed|money|count|uptime|tilde|day|at|on|when)\(/

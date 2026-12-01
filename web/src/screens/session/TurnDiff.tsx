@@ -10,17 +10,7 @@ import type { DiffState } from './diff/data'
 import { DiffSheet } from './diff/DiffSheet'
 import type { Editors } from './diff/useEditors'
 import type { TurnDiff as Diff } from './timeline'
-
-/** The paths a unified diff names. */
-function filesOf(unified: string): string[] {
-  const files: string[] = []
-  for (const text of unified.split('\n')) {
-    if (text.startsWith('diff --git ')) {
-      files.push(/ b\/(.+)$/.exec(text)?.[1] ?? text.slice('diff --git '.length))
-    }
-  }
-  return files
-}
+import { filesOf } from './turnDiff.logic'
 
 /** Asks before the files go back. The conversation is not rewound. */
 function Revert(props: { turn: number; disabled: boolean; onRevert: (turn: number) => boolean }) {

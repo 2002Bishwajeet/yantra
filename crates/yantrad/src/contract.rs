@@ -79,6 +79,7 @@ import type {
   GuestInvite,
   GuestInvited,
   GuestJoin,
+  GuestVisit,
   Here,
   HomeOpened,
   Joined,

@@ -1,0 +1,77 @@
+/* One card on the surface. The entry holds this file, so the screen draws
+   when the guest page's chunk did not arrive (Y-842). */
+
+.guest-gate {
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding:
+    calc(24px + var(--m3-safe-top))
+    calc(16px + var(--m3-safe-right))
+    calc(24px + var(--m3-safe-bottom))
+    calc(16px + var(--m3-safe-left));
+  color: var(--md-sys-color-on-surface);
+  background: var(--md-sys-color-surface);
+}
+
+.guest-gate__card {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  max-width: 440px;
+  padding: 32px 24px;
+  border-radius: var(--md-sys-shape-corner-extra-large);
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.guest-gate__mark {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 4px;
+  border-radius: var(--md-sys-shape-corner-large);
+  color: var(--md-sys-color-on-primary-container);
+  background: var(--md-sys-color-primary-container);
+}
+
+.guest-gate__mark svg {
+  width: 28px;
+  height: 28px;
+}
+
+.guest-gate__title {
+  margin: 0;
+  font: var(--md-sys-typescale-emphasized-headline-small);
+  letter-spacing: var(--md-sys-typescale-emphasized-headline-small-tracking);
+}
+
+.guest-gate__why {
+  margin: 0;
+}
+
+.guest-gate__actions {
+  display: flex;
+  flex-direction: column;
+  margin-top: 12px;
+}
+
+/* A phone has no room for a card on a surface: the words sit under the notch,
+   as the sign-in screen has them. */
+@media (max-width: 599px) {
+  .guest-gate {
+    align-content: start;
+    place-items: start stretch;
+    padding-block-start: calc(32px + var(--m3-safe-top));
+  }
+
+  .guest-gate__card {
+    padding: 0;
+    border-radius: 0;
+    background: none;
+  }
+}
