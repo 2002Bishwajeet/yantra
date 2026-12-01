@@ -13,11 +13,12 @@ export const meta = {
   ],
 }
 
-// args: { today: 'YYYY-MM-DD' (required), maxRows?: 3, parallel?: 3, rows?: ['Y-371'], retry?: ['Y-417'], dryRun?: false }
+// args: { today: 'YYYY-MM-DD' (required), maxRows?: 8, parallel?: 3, rows?: ['Y-371'], retry?: ['Y-417'], dryRun?: false }
 const A = args || {}
 if (!A.today) throw new Error('pass args.today as YYYY-MM-DD')
 const TODAY = A.today
-const MAX_ROWS = A.maxRows ?? 3
+// Y-853 (owner, 2026-12-01): a run goes on while rows merge, so it takes a chain, not three rows.
+const MAX_ROWS = A.maxRows ?? 8
 const PARALLEL = A.parallel ?? 3
 const DRY = !!A.dryRun
 const RETRY = A.retry || []
@@ -84,9 +85,10 @@ const TRIAGE_SCHEMA = {
           priority: { type: 'integer', minimum: 0, maximum: 5 },
           reason: { type: 'string' },
           size: { type: 'string', enum: ['small', 'large'], description: 'small: copy, a doc, or a change of one or two files with a plain done condition. Else large.' },
+          after: { type: 'array', items: { type: 'string' }, description: 'the Depends rows that are still todo and are themselves in rows; empty when every dependency is done or in review' },
           risk: { type: 'string', enum: ['normal', 'hard', 'security'], description: 'security: touches auth, sessions, passkeys, write routes, agent permissions, the updater, install or join, secrets, or builds a shell, ssh or tmux command from input. hard: a design or a bug a plain build is likely to get wrong. Else normal.' },
         },
-        required: ['id', 'title', 'kind', 'paths', 'priority', 'reason', 'size', 'risk'],
+        required: ['id', 'title', 'kind', 'paths', 'priority', 'reason', 'size', 'risk', 'after'],
       },
     },
     skipped: {
@@ -201,7 +203,7 @@ function triagePrompt(exclude) {
   return `Run git -C ${REPO} fetch origin, then read tracker.md from origin/main with git -C ${REPO} show origin/main:tracker.md. Do not read the file in the checkout: it can be stale or on another branch.
 Rank the open rows in its §3 that an agent can finish alone today.
 
-Eligible: status ⬜ todo, every row in Depends is ✅ done or 🔵 review (a 🔵 review row has merged; only a release has not marked it), and an agent can prove the done condition on this Linux box with cargo, podman and Playwright.
+Eligible: status ⬜ todo, every row in Depends is ✅ done or 🔵 review (a 🔵 review row has merged; only a release has not marked it) or is itself eligible today, and an agent can prove the done condition on this Linux box with cargo, podman and Playwright. A row that depends on an eligible todo row is eligible too: list those dependencies in after, and the run starts it when they merge (Y-853). A chain of such rows is eligible to its end.
 Not eligible: anything CLAUDE.md §B7 excludes. That covers rows that need the owner, a phone, a Pi, audio hardware, the Mac's keyboard or screen, Figma or Claude Design, a release cut, a new or amended ADR, or an answer to an open question. A check on a Mac over ssh is eligible: \`ssh biswa@bishwajeets-macbook-pro\` reaches the real Mac.
 Also skip: ${exclude.length ? exclude.join(', ') : 'nothing else'}.
 Also skip a row that an earlier report in ${REPO}/.claude/build-loop/ parked, unless its reason no longer holds on origin/main.${RETRY.length ? `\nThe owner asked to retry these parked rows, so they are eligible if nothing else rules them out: ${RETRY.join(', ')}. An open PR does not rule a retried row out: it continues on that PR's branch.` : ''}
@@ -480,7 +482,16 @@ const running = new Map()
 const building = new Set()
 for (;;) {
   while (building.size < PARALLEL && results.length + running.size < MAX_ROWS) {
-    const r = pool.find((x) => !attempted.has(x.id) && ![...running.values()].some((y) => clash(x, y.row)))
+    // Y-853: a row waits in the pool until every row in its after has merged in this run.
+    for (const x of pool) {
+      const dead = (x.after || []).find((d) => results.some((o) => o.id === d && o.status !== 'merged') || !pool.some((y) => y.id === d))
+      if (!attempted.has(x.id) && dead) {
+        attempted.add(x.id)
+        skipped.set(x.id, `Depends on ${dead}, which did not merge in this run.`)
+      }
+    }
+    const ready = (x) => (x.after || []).every((d) => results.some((o) => o.id === d && o.status === 'merged'))
+    const r = pool.find((x) => !attempted.has(x.id) && ready(x) && ![...running.values()].some((y) => clash(x, y.row)))
     if (!r) break
     attempted.add(r.id)
     log(`Start: ${r.id} (p${r.priority}, ${r.kind})`)
