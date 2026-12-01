@@ -44,6 +44,7 @@ start it with the `build-rows` workflow and `args.today`. It writes a report to
   or any `llms.txt` or `README.md`. One record PR after the wave updates them for every merged row,
   which is the build loop's exception to [CLAUDE.md §B5](../CLAUDE.md)'s same-PR rule. A small row skips the planner and the
   second review. Owner, 2026-11-24 (Y-836): each row edited those files, so each merge conflicted.
+  The record PR also moves each closed row from `tracker.md` to `docs/archive/` (Y-862).
 - **CI is the gate.** A row pushes its branch and opens its PR, and its checks on CI are the gate.
   Rows verify on CI in parallel. Merges run one at a time, and a branch need not be up to date with
   main to merge (Y-836): that rule sent every open PR through CI again after each merge. The laptop runs the walk and `just test-mac`. Owner, 2026-11-09 (Y-694).
