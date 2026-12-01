@@ -17,7 +17,7 @@ Yantra orchestrates `ssh`, `tmux` and `tailscale`. It does not replace them.
 On an always-on Linux box:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/2002Bishwajeet/yantra/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/2002Bishwajeet/yantra/v0.15.0/install.sh | bash
 ```
 
 The script verifies the release against a signed `SHA256SUMS`, starts the units and prints the
