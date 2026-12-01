@@ -200,7 +200,8 @@ describe('the timeline answers nothing', () => {
 
     says(socket, request)
     expect(screen.getByRole('status').textContent).toContain('The agent waits for the owner')
-    const card = screen.getByRole('region', { name: 'Waiting for the owner' })
+    // The request is the end of the conversation. The foot keeps the field in reach.
+    const card = within(screen.getByRole('region', { name: 'Conversation' })).getByRole('region', { name: 'Waiting for the owner' })
     expect(card.textContent).toContain('Claude wants to run a command')
     expect(card.textContent).toContain('cargo test -p yantra-core')
     expect(card.textContent).toContain('Only the owner can answer.')
@@ -293,8 +294,31 @@ describe('comments', () => {
     expect(screen.queryByRole('region', { name: 'Comments' })).toBeNull()
 
     says(socket, comment(1, 'Guest 1', 'try main'), comment(2, 'Owner', 'on it'), comment(2, 'Owner', 'on it'), comment(3, 'Guest 2', 'me too'))
-    const list = within(screen.getByRole('region', { name: 'Comments' })).getByRole('list')
-    expect(within(list).getAllByRole('listitem').map((one) => one.textContent)).toEqual(['Youtry main', 'Owneron it', 'Guest 2me too'])
+    // The tray shows the newest comment and counts the rest, so the foot stays short.
+    const tray = within(screen.getByRole('region', { name: 'Comments' }))
+    const shown = () => tray.getAllByRole('listitem').map((one) => one.textContent)
+    expect(shown()).toEqual(['Guest 2me too'])
+    expect(tray.getByRole('list').getAttribute('aria-label')).toBe('The newest comment')
+    const all = tray.getByRole('button', { name: 'All 3 comments' })
+    expect(all.getAttribute('aria-expanded')).toBe('false')
+
+    fireEvent.click(all)
+    expect(all.getAttribute('aria-expanded')).toBe('true')
+    expect(shown()).toEqual(['Youtry main', 'Owneron it', 'Guest 2me too'])
+    // The open list scrolls, so a keyboard reaches it.
+    expect(tray.getByRole('list', { name: 'Comments, newest last' }).tabIndex).toBe(0)
+
+    fireEvent.click(all)
+    expect(shown()).toEqual(['Guest 2me too'])
+  })
+
+  it('shows one comment whole, with no button', async () => {
+    const socket = await watching()
+    says(socket, thread, driver(null), comment(1, 'Owner', 'on it'))
+    const tray = within(screen.getByRole('region', { name: 'Comments' }))
+    expect(tray.getAllByRole('listitem').map((one) => one.textContent)).toEqual(['Owneron it'])
+    expect(tray.queryByRole('button')).toBeNull()
+    expect(tray.getByRole('list', { name: 'Comments, newest last' })).toBeTruthy()
   })
 
   it('reads the comments again from a socket that reopens', async () => {
@@ -350,7 +374,10 @@ describe('the controls', () => {
     const socket = await driving()
     const controls = screen.getByRole('region', { name: 'Controls' })
     expect(controls.textContent).toContain('You have the controls')
-    expect(controls.textContent).toContain('Your message goes to Claude. The owner approves each step.')
+    expect(controls.textContent).toContain('Your message goes to Claude. The owner approves each step and can take the controls back.')
+    // The card is the field's one hint while this guest drives.
+    expect(field().getAttribute('aria-describedby')).toBe(within(controls).getByText(/^Your message goes to Claude/).id)
+    expect(screen.queryByText(/you watch/)).toBeNull()
     expect(screen.getByText('Guest 1 · driving')).toBeTruthy()
     expect(field().getAttribute('aria-label')).toBe('Message Claude')
 
@@ -439,6 +466,11 @@ describe('the controls', () => {
     expect(within(queued).getAllByRole('listitem').map((one) => one.textContent)).toEqual(['Guest 1and the docs', 'then push'])
     expect(document.body.textContent).not.toContain('<guest')
     expect(document.body.textContent).not.toContain('label=')
+
+    // The foot shows two queued turns and counts the rest.
+    says(socket, { type: 'queue', threadId: 'a', texts: [wrapped('Guest 1', 'and the docs'), 'then push', 'then tag', 'then rest'] })
+    expect(within(queued).getAllByRole('listitem').map((one) => one.textContent)).toEqual(['Guest 1and the docs', 'then push'])
+    expect(within(queued).getByText('And 2 more')).toBeTruthy()
   })
 
   it('names each refusal of a guest’s own frame, and no other kind', () => {

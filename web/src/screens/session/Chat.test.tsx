@@ -2255,7 +2255,10 @@ describe('a guest on the thread (ADR-0048 decision 6)', () => {
     say(chatComment)
     say({ ...chatComment, seq: 4, from: 'Owner', text: 'On it' })
     say(chatComment)
-    await settled(() => expect(within(comments()).getAllByRole('listitem')).toHaveLength(2))
+    // The tray shows the newest comment, and All opens the rest.
+    const all = await settled(() => within(comments()).getByRole('button', { name: 'All 2 comments' }))
+    expect(within(comments()).getAllByRole('listitem').map((one) => one.textContent)).toEqual(['YouOn it'])
+    fireEvent.click(all)
     expect(within(comments()).getAllByRole('listitem').map((one) => one.textContent)).toEqual([
       'Guest 1Try the main branch',
       'YouOn it',

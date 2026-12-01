@@ -187,8 +187,8 @@ function Compose(props: {
           <Text emphasized render={<p />} scale="title-small">
             You have the controls
           </Text>
-          <Text render={<p />} scale="body-small">
-            Your message goes to {agent}. The owner approves each step.
+          <Text id={`${id}-controls`} render={<p />} scale="body-small">
+            Your message goes to {agent}. The owner approves each step and can take the controls back.
           </Text>
         </Card>
       ) : null}
@@ -204,7 +204,7 @@ function Compose(props: {
           {driving ? `Message ${agent}` : 'Comment on the session'}
         </h2>
         <Composer.Input
-          aria-describedby={`${id}-hint`}
+          aria-describedby={driving && !long ? `${id}-controls` : `${id}-hint`}
           aria-invalid={long || undefined}
           aria-label={driving ? `Message ${agent}` : 'Comment'}
           enterSends={enterSends()}
@@ -215,13 +215,12 @@ function Compose(props: {
         />
         <Composer.Footer actions={<PrimaryAction label={driving ? 'Send' : 'Send comment'} reason={reason} />} />
       </Composer.Root>
-      <Text id={`${id}-hint`} render={<p />} scale="body-small" tone={long ? 'error' : 'variant'}>
-        {long
-          ? reason
-          : driving
-            ? `You are ${me}. The owner can take the controls back at any time.`
-            : `You are ${me}, and you watch. A comment starts nothing.`}
-      </Text>
+      {/* The card above says what the field does while this guest drives. */}
+      {driving && !long ? null : (
+        <Text id={`${id}-hint`} render={<p />} scale="body-small" tone={long ? 'error' : 'variant'}>
+          {long ? reason : `You are ${me}, and you watch. A comment starts nothing.`}
+        </Text>
+      )}
     </div>
   )
 }
@@ -234,6 +233,7 @@ function Watching(props: { title: string | null; me: string; onEnded: (why: Visi
   const agent = timeline.harness ? LABEL[timeline.harness] : 'The agent'
   const rows = workRows(timeline, false)
   const end = useRef<HTMLDivElement>(null)
+  const footer = useRef<HTMLElement>(null)
   const pinned = useRef(true)
   const now = nowOf(timeline, trouble)
   const request = timeline.requests[0]
@@ -251,6 +251,15 @@ function Watching(props: { title: string | null; me: string; onEnded: (why: Visi
   useEffect(() => {
     if (pinned.current) end.current?.scrollIntoView?.({ block: 'end' })
   }, [timeline.entries, timeline.requests, shared.comments.length])
+  // The foot grows over the end of the conversation (a queued turn, the controls, every comment), so a pinned reader follows it.
+  useEffect(() => {
+    if (!footer.current || typeof ResizeObserver === 'undefined') return
+    const sized = new ResizeObserver(() => {
+      if (pinned.current) end.current?.scrollIntoView?.({ block: 'end' })
+    })
+    sized.observe(footer.current)
+    return () => sized.disconnect()
+  }, [])
 
   const live = link === 'open' && trouble === null
   const driving = shared.driver === props.me
@@ -300,12 +309,12 @@ function Watching(props: { title: string | null; me: string; onEnded: (why: Visi
             ) : null,
           )
         )}
+        {request ? <Waits agent={agent} more={timeline.requests.length - 1} request={request} /> : null}
       </section>
-      <footer className="guest__now">
+      <footer className="guest__now" ref={footer}>
         <div className="guest__in guest__foot">
-          {request ? <Waits agent={agent} more={timeline.requests.length - 1} request={request} /> : null}
           <Comments comments={shared.comments} me={props.me} />
-          <Queued agent={agent} texts={timeline.queued} />
+          <Queued agent={agent} most={2} texts={timeline.queued} />
           <p className="guest__status" role="status">
             <State state={now.state}>{now.text}</State>
           </p>

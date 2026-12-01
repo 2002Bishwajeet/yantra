@@ -1,30 +1,101 @@
 /* The comments of a shared thread: a quiet tray above the field, on the guest
-   page and in the owner's dock. */
+   page and in the owner's dock. It shows the newest comment and opens to all. */
 .comments {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 8px;
   box-sizing: border-box;
   width: 100%;
   max-width: var(--m3-page-max-reading);
   margin: 0 auto;
-  padding: 10px 16px;
+  padding: 8px 16px;
   border-radius: var(--md-sys-shape-corner-large);
   background: var(--md-sys-color-surface-container-high);
 }
 
-/* About four comments, then it scrolls, so the conversation stays in view on a phone. */
+.comments__title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.comments__title .m3-num {
+  font: var(--md-sys-typescale-label-medium);
+  letter-spacing: var(--md-sys-typescale-label-medium-tracking);
+}
+
+/* The button stays in the title's line, open or closed, and does not make that line taller. */
+.comments .comments__all {
+  gap: 4px;
+  height: 32px;
+  margin: -6px -8px -6px 0;
+}
+
+.comments__chevron {
+  width: 20px;
+  height: 20px;
+  transition: transform var(--md-sys-motion-duration-fast-spatial) var(--md-sys-motion-spring-fast-spatial);
+}
+
+.comments__all[aria-expanded="true"] .comments__chevron {
+  transform: rotate(180deg);
+}
+
 .comments__list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  max-height: 132px;
+  gap: 8px;
+  grid-column: 1 / -1;
   margin: 0;
   padding: 0;
+  list-style: none;
+}
+
+/* Open, the list scrolls and its height follows the window, so the conversation
+   stays in view on a phone. */
+.comments[data-open] .comments__list {
+  --comments-fade: 12px;
+  max-height: min(160px, 22dvh);
   overflow-y: auto;
   overscroll-behavior: contain;
-  list-style: none;
   border-radius: var(--md-sys-shape-corner-extra-small);
+}
+
+.comments[data-open] .comments__list:focus-visible {
+  outline: var(--md-sys-focus-ring-width) solid var(--md-sys-focus-ring-color);
+  outline-offset: var(--md-sys-focus-ring-offset);
+}
+
+/* A scrim at each end, as under the composer's dock: a line that scrolls out fades and is not
+   sliced. Each is the list's own room at that end, and the margin takes back the list's gap. */
+.comments[data-open] .comments__list::before,
+.comments[data-open] .comments__list::after {
+  content: "";
+  position: sticky;
+  z-index: 1;
+  flex: none;
+  height: var(--comments-fade);
+  pointer-events: none;
+}
+
+.comments[data-open] .comments__list::before {
+  top: 0;
+  margin-bottom: -8px;
+  background: linear-gradient(to bottom, var(--md-sys-color-surface-container-high), transparent);
+}
+
+.comments[data-open] .comments__list::after {
+  bottom: 0;
+  margin-top: -8px;
+  background: linear-gradient(to top, var(--md-sys-color-surface-container-high), transparent);
+}
+
+/* One comment has no button and nothing above it to scroll to, so it sits close under the title. */
+.comments[data-open]:not(:has(.comments__all)) .comments__list {
+  --comments-fade: 4px;
 }
 
 .comments__one {
@@ -58,8 +129,17 @@
   overflow-wrap: anywhere;
 }
 
+/* Closed, the newest comment takes two lines at most. *All* shows the rest of it. */
+.comments:not([data-open]) .comments__text {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .comments__one {
+  .comments__one,
+  .comments__chevron {
     transition: none;
   }
 }

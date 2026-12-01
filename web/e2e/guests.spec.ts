@@ -125,7 +125,7 @@ test.describe('guests', () => {
     await expect(header(page)).toHaveAccessibleName(/^Guests\s*1 link not opened$/)
   })
 
-  test('the owner passes the controls, comments, and takes the controls back', async ({ page }) => {
+  test('the owner passes the controls, comments, and takes the controls back', async ({ page, size }) => {
     const field = page.getByRole('combobox', { name: /^Message Claude/ })
     await expect(field).toBeVisible()
     const panel = await openPanel(page)
@@ -150,8 +150,13 @@ test.describe('guests', () => {
     const tray = page.getByRole('region', { name: 'Comments' }).getByRole('listitem')
     await expect(tray).toHaveText(['YouSlow down'])
     expect((await page.request.post('/api/fixture/guest-comment', { data: { text: 'Try the main branch' } })).status()).toBe(204)
-    await expect(tray).toHaveText(['YouSlow down', 'Guest 1Try the main branch'])
+    // The tray shows the newest comment, and All opens the rest.
+    await expect(tray).toHaveText(['Guest 1Try the main branch'])
     expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0)
+    await axe(page)
+    await screenshot(page, 'guest-handover', 'guests', size)
+    await page.getByRole('button', { name: 'All 2 comments' }).click()
+    await expect(tray).toHaveText(['YouSlow down', 'Guest 1Try the main branch'])
     await axe(page)
 
     const back = controls.getByRole('button', { name: 'Take back' })

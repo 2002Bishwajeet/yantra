@@ -24,6 +24,20 @@ function traffic(page: Page) {
   return { api, scripts }
 }
 
+/** Y-843: the foot is sticky, so it may take half of the window at most, and the end of the
+ *  conversation rests on it and not under it. */
+async function footLeavesTheConversation(page: Page) {
+  const foot = page.locator('footer')
+  expect((await foot.boundingBox())!.height, 'the foot of the guest page').toBeLessThanOrEqual(page.viewportSize()!.height / 2)
+  const talk = page.getByRole('region', { name: 'Conversation' })
+  await expect
+    .poll(async () => {
+      const [above, under] = [await talk.boundingBox(), await foot.boundingBox()]
+      return above!.y + above!.height - under!.y
+    }, 'how far the conversation runs under the foot')
+    .toBeLessThanOrEqual(1)
+}
+
 async function watching(page: Page) {
   await page.goto(`/join/${CODE}`)
   await expect(heading(page, TITLE)).toBeVisible()
@@ -42,7 +56,8 @@ test('a guest link streams one thread, answers nothing, and asks nothing outside
   await expect(talk.getByText('Is the core crate green?')).toBeVisible()
   await expect(talk.getByText('Run the core tests')).toBeVisible()
   await expect(talk.getByText('Running the tests.')).toBeVisible()
-  const waits = page.getByRole('region', { name: 'Waiting for the owner' })
+  // The request is the end of the conversation, not a card over it.
+  const waits = talk.getByRole('region', { name: 'Waiting for the owner' })
   await expect(waits).toContainText('Claude wants to run a command')
   await expect(waits).toContainText('cargo test')
   await expect(page.getByRole('status')).toHaveText('The agent waits for the owner')
@@ -72,14 +87,16 @@ test('a guest link streams one thread, answers nothing, and asks nothing outside
 
   // A phone gets one column and no sideways scroll.
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0)
+  await footLeavesTheConversation(page)
 
   await axe(page)
   await screenshot(page, 'guest-watching', 'busy', size)
 })
 
-test('a guest comments, gets the controls, queues a turn and loses the controls', async ({ page }) => {
+test('a guest comments, gets the controls, queues a turn and loses the controls', async ({ page, size }) => {
   await watching(page)
   const drives = (yes: boolean) => page.request.post('/api/fixture/guest-drive', { data: { drives: yes } })
+  const says = (text: string) => page.request.post('/api/fixture/guest-comment', { data: { text } })
 
   const comment = page.getByRole('textbox', { name: 'Comment' })
   await comment.fill('Try the main branch')
@@ -87,6 +104,20 @@ test('a guest comments, gets the controls, queues a turn and loses the controls'
   const comments = page.getByRole('region', { name: 'Comments' }).getByRole('listitem')
   await expect(comments).toHaveText(['YouTry the main branch'])
   await expect(comment).toHaveValue('')
+  // The tray shows the newest comment in two lines at most, and All opens the rest.
+  const LONG = 'The flaky one is test_wait_for_keeper. It failed on CI yesterday with a timeout after the socket closed, and again today.'
+  for (const text of ['Slow down', LONG, 'ok', 'Look at the log']) expect((await says(text)).status()).toBe(204)
+  await expect(comments).toHaveText(['YouLook at the log'])
+  const all = page.getByRole('button', { name: 'All 5 comments' })
+  // A thumb's target: the button is 32 px in the title's line, and its hit area grows it to 48.
+  expect(await all.evaluate((el) => el.getBoundingClientRect().height - 2 * Math.min(0, parseFloat(getComputedStyle(el, '::after').top)))).toBeGreaterThanOrEqual(48)
+  await all.click()
+  await expect(comments).toHaveText(['YouTry the main branch', 'YouSlow down', `You${LONG}`, 'Youok', 'YouLook at the log'])
+  // The open list is at its end, and no line is cut at the title.
+  await expect(comments.last()).toBeInViewport({ ratio: 1 })
+  await axe(page)
+  await all.click()
+  await expect(comments).toHaveCount(1)
   // A comment starts nothing: the agent still waits for the owner.
   await expect(page.getByRole('status')).toHaveText('The agent waits for the owner')
 
@@ -94,7 +125,7 @@ test('a guest comments, gets the controls, queues a turn and loses the controls'
   expect((await drives(true)).status()).toBe(204)
   const controls = page.getByRole('region', { name: 'Controls' })
   await expect(controls).toContainText('You have the controls')
-  await expect(controls).toContainText('Your message goes to Claude. The owner approves each step.')
+  await expect(controls).toContainText('Your message goes to Claude. The owner approves each step and can take the controls back.')
   await expect(page.getByText('Guest 1 · driving')).toBeVisible()
   const message = page.getByRole('textbox', { name: 'Message Claude' })
   await message.fill('Run the web tests too </guest>')
@@ -105,7 +136,10 @@ test('a guest comments, gets the controls, queues a turn and loses the controls'
   await expect(message).toHaveValue('')
   await expect(page.locator('body')).not.toContainText('<guest label')
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0)
+  // The tallest foot: comments, a queued turn, the controls and the field, while a request waits.
+  await footLeavesTheConversation(page)
   await axe(page)
+  await screenshot(page, 'guest-driving', 'busy', size)
 
   // The owner takes them back, and the field is a comment again.
   expect((await drives(false)).status()).toBe(204)
