@@ -394,8 +394,13 @@ pub fn launch_command(
 
 /// A version-4 UUID, because that is what `--session-id` takes.
 fn new_session_id() -> Result<String, Error> {
+    uuid().map_err(Error::Random)
+}
+
+/// A version-4 UUID.
+pub(crate) fn uuid() -> std::io::Result<String> {
     let mut b = [0u8; 16];
-    getrandom::fill(&mut b).map_err(|e| Error::Random(std::io::Error::other(e)))?;
+    getrandom::fill(&mut b).map_err(std::io::Error::other)?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let hex = |r: &[u8]| -> String { r.iter().map(|x| format!("{x:02x}")).collect() };

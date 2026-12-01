@@ -1774,6 +1774,13 @@ type Waiter = oneshot::Sender<Following>;
 type Following = Result<broadcast::Receiver<Sent>, Failure>;
 
 impl Held {
+    /// Whether `live` is the keeper the registry holds for its thread.
+    fn current(&self, live: &Live) -> bool {
+        self.lives
+            .get(&live.id)
+            .is_some_and(|held| std::ptr::eq(held.as_ref(), live))
+    }
+
     /// Takes the turns held for `live`'s thread, and tells every socket the queue is empty.
     fn drain_next(&mut self, live: &Live) -> Vec<Next> {
         let next = self.next.remove(&live.id).unwrap_or_default();
@@ -2038,11 +2045,7 @@ impl Registry {
     /// runs no turn and is not closing, has left the registry, or reverts gives `next` back.
     fn hold(&self, live: &Live, next: Next) -> Result<(), Next> {
         let mut held = self.lock();
-        let current = held
-            .lives
-            .get(&live.id)
-            .is_some_and(|held| std::ptr::eq(held.as_ref(), live));
-        if !current || !live.lock().holds() || held.reverting.contains(&live.id) {
+        if !held.current(live) || !live.lock().holds() || held.reverting.contains(&live.id) {
             return Err(next);
         }
         let queue = held.next.entry(live.id.clone()).or_default();
@@ -2058,9 +2061,7 @@ impl Registry {
         let open = {
             let held = self.lock();
             let state = live.lock();
-            held.lives
-                .get(&live.id)
-                .is_some_and(|held| std::ptr::eq(held.as_ref(), live))
+            held.current(live)
                 && !held.reverting.contains(&live.id)
                 && state.busy
                 && !state.checkpointing
@@ -4542,6 +4543,7 @@ async fn steer<M: Machine>(
     claude: &mut ClaudeKeeper,
     mut turn: Next,
 ) {
+    // A turn that is held here waits for the turn's end, in this keeper or the next.
     turn.steer = false;
     let same = turn.mode == claude.mode
         && turn.interaction == claude.session.interaction()

@@ -18,7 +18,8 @@
 //! output or file content is ever logged.
 //!
 //! **A user line written during a turn steers it** (Y-858). Measured on claude
-//! 2.1.333 with `--replay-user-messages`; the fixture's 2.1.291 was not measured:
+//! 2.1.333 with `--replay-user-messages`. `tests/claude.rs` proves facts 1, 2,
+//! 4, 5 and 6 on the fixture's claude, which is 2.1.291:
 //!
 //! 1. Claude reads the line at the turn's next tool result. The turn keeps its
 //!    one `result` and gets no second `init`.
@@ -337,7 +338,7 @@ impl Session {
     /// result, or in a turn of its own when the running one ends first, and
     /// writes it back there, which makes the event the browser draws.
     pub fn steer(&self, text: &str) -> Result<(), Error> {
-        let uuid = uuid()?;
+        let uuid = agent::uuid().map_err(Error::Random)?;
         let mut line = user(text);
         line["uuid"] = json!(uuid);
         // Under the lock, so the copy is never read before the line is in flight.
@@ -546,23 +547,6 @@ fn steered(run: Option<&str>, steer: Steer) -> Event {
         delta: steer.text,
         item_id: Some(format!("user:{}:s:{}", run.unwrap_or_default(), steer.uuid)),
     })
-}
-
-/// A version 4 UUID, which Claude asks of a line it is to write back by id.
-fn uuid() -> Result<String, Error> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|error| Error::Random(std::io::Error::other(error)))?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    ))
 }
 
 const EXIT_PLAN_MODE: &str = "ExitPlanMode";
@@ -1514,9 +1498,9 @@ pub fn replay(thread: &str, run: &str, out: &[u8], input: &[u8]) -> Replayed {
                 interrupted = true;
             }
             Ok(Sent::ControlRequest { request }) if request.subtype == "cancel_async_message" => {
-                let lines = state.steers.iter_mut();
-                for steer in
-                    lines.filter(|steer| Some(&steer.uuid) == request.message_uuid.as_ref())
+                let mut lines = state.steers.iter_mut();
+                if let Some(steer) =
+                    lines.find(|steer| Some(&steer.uuid) == request.message_uuid.as_ref())
                 {
                     steer.unsent = true;
                 }
