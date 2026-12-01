@@ -851,8 +851,19 @@ const routes = [
       200,
       s.guests
         .filter((one) => one.workspace === name && one.thread === thread)
-        .map(({ id, opened, since, left }) => ({ id, opened, since, left })),
+        .map(({ id, opened, label = null, since, left }) => ({ id, opened, label, driving: opened && label === s.driver, since, left })),
     ],
+  ],
+  // Y-843: guest.rs's pass and take back. Only a visit to this thread gets the controls.
+  [
+    'PUT',
+    /^\/api\/workspaces\/([^/]+)\/threads\/([^/]+)\/driver$/,
+    (s, [name, thread], sent) => {
+      const visit = s.guests.find((one) => one.id === sent.guest && one.opened && one.workspace === name && one.thread === thread)
+      if (sent.guest !== null && !visit) return [404, 'no guest visit to this session has that id']
+      drive(s, visit?.label ?? null)
+      return [204]
+    },
   ],
   [
     'POST',
@@ -869,8 +880,11 @@ const routes = [
     'DELETE',
     /^\/api\/guests\/([^/]+)$/,
     (s, [id]) => {
-      if (!s.guests.some((one) => one.id === id)) return [404, 'no guest link or visit has that id']
+      const ended = s.guests.find((one) => one.id === id)
+      if (!ended) return [404, 'no guest link or visit has that id']
       s.guests = s.guests.filter((one) => one.id !== id)
+      // chat.rs: the controls go back to the owner with the driver's lease.
+      if (ended.opened && ended.label === s.driver) drive(s, null)
       return [204]
     },
   ],
@@ -1044,7 +1058,59 @@ const routes = [
       return [204]
     },
   ],
+  // Y-843: what the other side does, for a spec that has one page. The owner passes the controls
+  // to the guest or takes them back, and a guest comments.
+  [
+    'POST',
+    /^\/api\/fixture\/guest-drive$/,
+    (s, _, sent) => {
+      drive(s, sent.drives ? GUEST : null)
+      return [204]
+    },
+  ],
+  [
+    'POST',
+    /^\/api\/fixture\/guest-comment$/,
+    (s, _, sent) => {
+      comment(s, GUEST, sent.text)
+      return [204]
+    },
+  ],
 ]
+
+// lease.rs's labels: the fixture's one guest has the first seat.
+const GUEST = 'Guest 1'
+const OWNER = 'Owner'
+
+/** Every socket of the thread, the owner's and the guest's, as chat.rs's `reseat` reaches them. */
+function everySocket(state, frame) {
+  const text = JSON.stringify(frame)
+  for (const ws of [...(state.chatSockets ?? []), ...(state.guestSockets ?? [])]) ws.send(text, { binary: false })
+}
+
+/** Whether a guest holds a visit to the thread, so the daemon says who drives and keeps comments. */
+const visited = (state) => state.guestLease || state.guests.some((one) => one.opened && one.thread === THREAD)
+
+function drive(state, label) {
+  state.driver = label
+  everySocket(state, { type: 'driver', threadId: THREAD, label })
+}
+
+function comment(state, from, text) {
+  const kept = (state.comments ??= [])
+  kept.push({ type: 'comment', threadId: THREAD, seq: kept.length + 1, from, text })
+  everySocket(state, kept[kept.length - 1])
+}
+
+/** chat.rs's `tell_shared` on an attach: the driver and the kept comments, only while a guest visits. */
+function shared(state, say) {
+  if (!visited(state)) return
+  say({ type: 'driver', threadId: THREAD, label: state.driver ?? null })
+  for (const one of state.comments ?? []) say(one)
+}
+
+/** lease.rs's `said`: a guest's turn as the agent and every page get it. */
+const guestSaid = (text) => `<guest label="${GUEST}">\n${text.replace(/<(\/?guest)/gi, '&lt;$1')}\n</guest>`
 
 // guest.rs's refusals, word for word.
 const GUEST_FULL_CODE = 'f'.repeat(32)
@@ -1372,6 +1438,7 @@ function converse(state, request, socket, head, name, thread, after, home = fals
         HISTORY.forEach(([kind, text], index) => say(delta(kind, text, `history:${index}`)))
         if (keeper.held) keeper.log.forEach(say)
       }
+      if (!home) shared(state, say)
     }
     const elsewhere = 'another tab is running a turn or a revert in this thread; wait for it to end'
     let known = thread
@@ -1409,7 +1476,12 @@ function converse(state, request, socket, head, name, thread, after, home = fals
       } catch {}
       if (frame?.type === 'ping') {
         say({ type: 'pong' })
+      } else if (frame?.type === 'comment' && typeof frame.text === 'string') {
+        // Y-843: the owner's comment, which needs a guest to read it.
+        if (home || !visited(state)) return fail('badFrame', 'no guest lease is live')
+        comment(state, OWNER, frame.text)
       } else if (frame?.type === 'turn' && typeof frame.text === 'string') {
+        if (!home && state.driver) return fail('notDriver', `${state.driver} has the controls: take them back to send a turn`)
         if (keeper.held) return fail('busy', 'a turn is running; stop it or wait for it to end')
         if (running.has(THREAD)) return fail('busy', elsewhere)
         if (!known) {
@@ -1467,15 +1539,16 @@ function converse(state, request, socket, head, name, thread, after, home = fals
       } else if (frame?.type === 'answer') {
         fail('badFrame', 'no turn is running, so nothing is waiting')
       } else {
-        fail('badFrame', 'a frame is a turn, an answer, a cancel, a revert, a diff or a stop')
+        fail('badFrame', 'a frame is a turn, an answer, a cancel, a revert, a diff, a stop or a comment')
       }
     })
   })
 }
 
 /** guest.rs's socket (Y-842): the lease's thread, replayed as far as the permission request,
- *  which only the owner answers. It answers a ping and takes no other frame, as chat.rs's
- *  `Watcher` does, and a socket with no lease is refused before the upgrade. */
+ *  which only the owner answers. It takes a ping, a comment and a turn and no other frame, as
+ *  chat.rs's `Watcher` does (Y-843), and a socket with no lease is refused before the upgrade.
+ *  The replay's turn still runs, so the driving guest's turn is queued. */
 function watch(state, request, socket, head) {
   if (!state.guestLease) {
     socket.end(`HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n${NO_GUEST_LEASE}`)
@@ -1493,9 +1566,23 @@ function watch(state, request, socket, head) {
     HISTORY.forEach((one, index) => say(delta(one, `history:${index}`)))
     say(delta(['user_text', 'Run the core tests'], 'user:G1:1'))
     turn.slice(0, asked).forEach((one, index) => say({ ...one, threadId: THREAD, cursor: `G1:${index + 1}:0` }))
-    say({ type: 'queue', threadId: THREAD, texts: [] })
+    say({ type: 'queue', threadId: THREAD, texts: state.guestQueue ?? [] })
+    shared(state, say)
     ws.on('message', (data, binary) => {
-      if (!binary && data.toString() === '{"type":"ping"}') say({ type: 'pong' })
+      let frame = null
+      try {
+        frame = binary ? null : JSON.parse(data.toString())
+      } catch {}
+      if (frame?.type === 'ping') {
+        say({ type: 'pong' })
+      } else if (frame?.type === 'comment' && typeof frame.text === 'string') {
+        comment(state, GUEST, frame.text)
+      } else if (frame?.type === 'turn' && typeof frame.text === 'string') {
+        if (state.driver !== GUEST) return say({ type: 'error', kind: 'notDriver', said: 'the owner has the controls' })
+        const queued = (state.guestQueue ??= [])
+        queued.push(guestSaid(frame.text))
+        everySocket(state, { type: 'queue', threadId: THREAD, texts: queued })
+      }
     })
   })
 }

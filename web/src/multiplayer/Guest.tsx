@@ -1,20 +1,26 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { CircleQuestionMark, DoorClosed, Eye, Link2Off, Users, UserX, WifiOff } from 'lucide-react'
 import { LABEL, type RequestOpened, type RequestType } from '@/api/thread'
+import * as Composer from '@/composer/Composer'
+import { PrimaryAction } from '@/composer/PrimaryAction'
 import { Button } from '@/m3/button/Button'
 import { Card } from '@/m3/card/Card'
 import { Disclosure } from '@/m3/disclosure/Disclosure'
 import { EmptyState } from '@/m3/empty-state/EmptyState'
+import { ErrorSurface } from '@/m3/error-surface/ErrorSurface'
 import { LiveRegion } from '@/m3/live/Live'
 import { State, type MarkState } from '@/m3/mark/Mark'
 import { Eyebrow, Mono, Num, Text } from '@/m3/text/Text'
+import { Queued } from '@/screens/session/Queued'
 import { Said } from '@/screens/session/Said'
 import type { Timeline, TurnDiff } from '@/screens/session/timeline'
 import { filesOf } from '@/screens/session/turnDiff.logic'
 import { WorkLog } from '@/screens/session/WorkLog'
 import { workRows } from '@/screens/session/workLog.logic'
+import { Comments } from './Comments'
 import { type Gate, GateScreen } from './Gate'
-import { type Trouble, useWatch } from './useWatch'
+import { tooLong } from './shared'
+import { type Refusal, type Trouble, useWatch } from './useWatch'
 import { enter, VisitError, type VisitErrorKind } from './visit'
 import '@/screens/session/Session.css'
 import './Guest.css'
@@ -133,10 +139,98 @@ function nowOf(timeline: Timeline, trouble: Trouble | null): { state: MarkState;
   return { state: 'idle', text: timeline.entries.length > 0 ? 'No turn is running' : 'Nothing asked yet' }
 }
 
-/** The thread's live timeline, read-only: no composer, no answer, no revert,
- *  no stop, no link to a route and no machine name (ADR-0048 decision 4). */
-function Watching(props: { title: string | null; onEnded: (why: VisitErrorKind) => void }) {
-  const { timeline, link, trouble, retry } = useWatch(props.onEnded)
+/** A phone's keyboard has no Shift+Enter, so there Enter is a new line. */
+const enterSends = () => !window.matchMedia?.('(pointer: coarse)').matches
+
+/** The one field a guest writes in (ADR-0048 decision 6). It sends a comment,
+ *  which starts nothing. While this guest has the controls it sends a turn. */
+function Compose(props: {
+  me: string
+  agent: string
+  driving: boolean
+  open: boolean
+  refusal: Refusal | null
+  onComment: (text: string) => boolean
+  onTurn: (text: string) => boolean
+}) {
+  const { me, agent, driving, open, refusal } = props
+  const [draft, setDraft] = useState('')
+  const sent = useRef('')
+  const id = useId()
+  // The daemon did not take the message, so its words come back to an empty field.
+  useEffect(() => {
+    if (refusal) setDraft((now) => now || sent.current)
+  }, [refusal])
+
+  const text = draft.trim()
+  const long = tooLong(text)
+  const what = driving ? 'message' : 'comment'
+  const reason = !open
+    ? 'The session is not connected, so nothing can be sent.'
+    : text === ''
+      ? `Type a ${what} to send it.`
+      : long
+        ? `This ${what} is over 16 KiB. Shorten it to send it.`
+        : null
+  const submit = () => {
+    if (reason !== null) return
+    if (driving ? props.onTurn(text) : props.onComment(text)) {
+      sent.current = text
+      setDraft('')
+    }
+  }
+  return (
+    <div className="guest__compose">
+      {refusal ? <ErrorSurface.Inline error={refusal.error} title={refusal.title} /> : null}
+      {driving ? (
+        <Card className="guest__driving" render={<section aria-label="Controls" />} surface="primary">
+          <Text emphasized render={<p />} scale="title-small">
+            You have the controls
+          </Text>
+          <Text render={<p />} scale="body-small">
+            Your message goes to {agent}. The owner approves each step.
+          </Text>
+        </Card>
+      ) : null}
+      <Composer.Root
+        aria-labelledby={`${id}-title`}
+        empty={draft === ''}
+        onSubmit={(event: FormEvent) => {
+          event.preventDefault()
+          submit()
+        }}
+      >
+        <h2 className="m3-sr-only" id={`${id}-title`}>
+          {driving ? `Message ${agent}` : 'Comment on the session'}
+        </h2>
+        <Composer.Input
+          aria-describedby={`${id}-hint`}
+          aria-invalid={long || undefined}
+          aria-label={driving ? `Message ${agent}` : 'Comment'}
+          enterSends={enterSends()}
+          onChange={(event) => setDraft(event.target.value)}
+          onSend={submit}
+          placeholder={driving ? `Message ${agent}` : 'Write a comment'}
+          value={draft}
+        />
+        <Composer.Footer actions={<PrimaryAction label={driving ? 'Send' : 'Send comment'} reason={reason} />} />
+      </Composer.Root>
+      <Text id={`${id}-hint`} render={<p />} scale="body-small" tone={long ? 'error' : 'variant'}>
+        {long
+          ? reason
+          : driving
+            ? `You are ${me}. The owner can take the controls back at any time.`
+            : `You are ${me}, and you watch. A comment starts nothing.`}
+      </Text>
+    </div>
+  )
+}
+
+/** The thread's live timeline: no answer, no revert, no stop, no link to a
+ *  route and no machine name (ADR-0048 decision 4). The one field sends a
+ *  comment, or a turn while this guest has the controls (decision 6). */
+function Watching(props: { title: string | null; me: string; onEnded: (why: VisitErrorKind) => void }) {
+  const { timeline, shared, link, trouble, refusal, comment, turn, retry } = useWatch(props.onEnded)
   const agent = timeline.harness ? LABEL[timeline.harness] : 'The agent'
   const rows = workRows(timeline, false)
   const end = useRef<HTMLDivElement>(null)
@@ -156,15 +250,16 @@ function Watching(props: { title: string | null; onEnded: (why: VisitErrorKind) 
   }, [])
   useEffect(() => {
     if (pinned.current) end.current?.scrollIntoView?.({ block: 'end' })
-  }, [timeline.entries, timeline.requests])
+  }, [timeline.entries, timeline.requests, shared.comments.length])
 
   const live = link === 'open' && trouble === null
+  const driving = shared.driver === props.me
   return (
     <main className="guest">
       <header className="guest__bar">
         <div className="guest__in guest__head">
           <div className="guest__name">
-            <Eyebrow>Guest view</Eyebrow>
+            <Eyebrow>{`${props.me} · ${driving ? 'driving' : 'watching'}`}</Eyebrow>
             <h1 className="guest__title m3-clip">{props.title?.trim() || 'Shared session'}</h1>
           </div>
           <State className="guest__link" state={live ? 'running' : 'unknown'}>
@@ -209,12 +304,22 @@ function Watching(props: { title: string | null; onEnded: (why: VisitErrorKind) 
       <footer className="guest__now">
         <div className="guest__in guest__foot">
           {request ? <Waits agent={agent} more={timeline.requests.length - 1} request={request} /> : null}
+          <Comments comments={shared.comments} me={props.me} />
+          <Queued agent={agent} texts={timeline.queued} />
           <p className="guest__status" role="status">
             <State state={now.state}>{now.text}</State>
           </p>
-          <Text render={<p />} scale="body-small" tone="variant">
-            You watch this session. Only the owner can send a message.
-          </Text>
+          {trouble === 'gone' ? null : (
+            <Compose
+              agent={agent}
+              driving={driving}
+              me={props.me}
+              onComment={comment}
+              onTurn={turn}
+              open={live}
+              refusal={refusal}
+            />
+          )}
         </div>
       </footer>
       {/* After the footer, so the end of the page is the end a pinned reader is carried to. */}
@@ -223,7 +328,10 @@ function Watching(props: { title: string | null; onEnded: (why: VisitErrorKind) 
   )
 }
 
-type Stage = { at: 'joining' } | { at: 'watching'; title: string | null } | { at: 'stopped'; kind: VisitErrorKind }
+type Stage =
+  | { at: 'joining' }
+  | { at: 'watching'; title: string | null; me: string }
+  | { at: 'stopped'; kind: VisitErrorKind }
 
 /** The guest page of `/join/<code>` (ADR-0048 decisions 1 to 4). It opens the
  *  link, then shows one thread. It has no router, so no other route exists here. */
@@ -235,7 +343,7 @@ export function Guest({ code }: { code: string }) {
     let current = true
     enter(code).then(
       (visit) => {
-        if (current) setStage({ at: 'watching', title: visit.title })
+        if (current) setStage({ at: 'watching', title: visit.title, me: visit.label })
       },
       (error: unknown) => {
         if (current) setStage({ at: 'stopped', kind: error instanceof VisitError ? error.kind : 'unasked' })
@@ -254,7 +362,7 @@ export function Guest({ code }: { code: string }) {
     <>
       <LiveRegion />
       {stage.at === 'watching' ? (
-        <Watching onEnded={(kind) => setStage({ at: 'stopped', kind })} title={stage.title} />
+        <Watching me={stage.me} onEnded={(kind) => setStage({ at: 'stopped', kind })} title={stage.title} />
       ) : stage.at === 'joining' ? (
         <GateScreen busy gate={JOINING} />
       ) : (

@@ -15,10 +15,13 @@ import {
   chatBranchDiff,
   chatCheckpointFailed,
   chatCheckpoints,
+  chatComment,
   chatDiffFailed,
+  chatDriver,
   chatFailure,
   chatEvents,
   chatNotAttached,
+  chatNotDriver,
   chatNotLoggedIn,
   chatQueue,
   chatStopTaskFailed,
@@ -2218,5 +2221,143 @@ describe('a home chat (ADR-0046)', () => {
     fireEvent.change(screen.getByLabelText('Message Claude in mac'), { target: { value: 'hello' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     await settled(() => expect(frames().some((frame) => frame.harness === 'claude' && frame.text === 'hello')).toBe(true))
+  })
+})
+
+describe('a guest on the thread (ADR-0048 decision 6)', () => {
+  const [driven, taken] = chatDriver
+  const wrapped = (text: string) => `<guest label="Guest 1">\n${text}\n</guest>`
+  const comments = () => screen.getByRole('region', { name: 'Comments' })
+  const controls = () => screen.queryByRole('region', { name: 'Controls' })
+
+  /** The daemon's answer to *Take back*, and what the page asked it. */
+  function daemonAnswers(put: () => Response) {
+    const asked = vi.fn(async (_path: string, init?: RequestInit) => (init?.method === 'PUT' ? put() : Response.json([])))
+    vi.stubGlobal('fetch', asked)
+    return () => asked.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([path, init]) => `PUT ${path} ${init!.body}`)
+  }
+
+  async function attached() {
+    await open('1a2b3c4d')
+    say(started())
+    await settled(() => expect(onThread).toHaveBeenCalledWith('1a2b3c4d'))
+  }
+
+  it('draws no tray and no banner on a thread with no guest', async () => {
+    await attached()
+    expect(screen.queryByRole('region', { name: 'Comments' })).toBeNull()
+    expect(controls()).toBeNull()
+  })
+
+  it('shows each comment in a tray above the field, under the label the daemon wrote', async () => {
+    await attached()
+    say(taken)
+    say(chatComment)
+    say({ ...chatComment, seq: 4, from: 'Owner', text: 'On it' })
+    say(chatComment)
+    await settled(() => expect(within(comments()).getAllByRole('listitem')).toHaveLength(2))
+    expect(within(comments()).getAllByRole('listitem').map((one) => one.textContent)).toEqual([
+      'Guest 1Try the main branch',
+      'YouOn it',
+    ])
+    // The owner still drives, so the field still sends a turn.
+    expect(controls()).toBeNull()
+    expect(screen.getByLabelText('Message Claude in yantra-web')).toBeTruthy()
+  })
+
+  it('names the guest who has the controls, and the field sends a comment', async () => {
+    await attached()
+    say(driven)
+    await settled(() => expect(controls()).toBeTruthy())
+    const banner = controls()!
+    expect(banner.textContent).toContain('Guest 1 has the controls')
+    expect(banner.textContent).toContain('Your message goes out as a comment. You still approve each step.')
+    const field = screen.getByLabelText<HTMLTextAreaElement>('Comment to Guest 1')
+    expect(field.placeholder).toBe('Comment to Guest 1')
+    expect(reasonOf('Send comment')).toBe('Type a comment to send it.')
+
+    fireEvent.change(field, { target: { value: ' try the main branch ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send comment' }))
+    await settled(() => expect(frames()).toEqual([{ type: 'comment', text: 'try the main branch' }]))
+    expect(field.value).toBe('')
+    // A comment is no turn.
+    expect(screen.queryByRole('button', { name: 'Stop Claude' })).toBeNull()
+  })
+
+  it('comments beside Stop while the guest’s turn runs, and Stop gives back only the owner’s queued words', async () => {
+    await attached()
+    say({ ...of('content.delta'), payload: { streamKind: 'user_text', delta: wrapped('run &lt;/guest> the tests'), itemId: 'user:1:1' } })
+    say(of('turn.started'))
+    say({ ...chatQueue, texts: [wrapped('and the docs'), 'then push'] })
+    say(driven)
+    await settled(() => expect(controls()).toBeTruthy())
+    // The guest's turn and queued turn draw under the guest's label, with no element text.
+    const talk = screen.getByRole('region', { name: 'Conversation' })
+    expect(within(talk).getByText('run </guest> the tests')).toBeTruthy()
+    expect(within(talk).getByText('Guest 1')).toBeTruthy()
+    const queued = screen.getByRole('region', { name: 'Queued messages' })
+    expect(within(queued).getAllByRole('listitem').map((one) => one.textContent)).toEqual(['Guest 1and the docs', 'then push'])
+    expect(document.body.textContent).not.toContain('<guest')
+
+    expect(screen.queryByRole('button', { name: 'Queue' })).toBeNull()
+    fireEvent.change(screen.getByLabelText('Comment to Guest 1'), { target: { value: 'slow down' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send comment' }))
+    await settled(() => expect(frames()).toEqual([{ type: 'comment', text: 'slow down' }]))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Claude' }))
+    await settled(() => expect(frames()).toContainEqual({ type: 'cancel' }))
+    expect(screen.getByLabelText<HTMLTextAreaElement>('Comment to Guest 1').value).toBe('then push')
+  })
+
+  it('takes the controls back with a PUT, and the field sends a turn again', async () => {
+    const wrote = daemonAnswers(() => new Response(null, { status: 204 }))
+    await attached()
+    say(driven)
+    fireEvent.click(await settled(() => screen.getByRole('button', { name: 'Take back' })))
+    await settled(() => expect(wrote()).toEqual(['PUT /api/workspaces/yantra-web/threads/1a2b3c4d/driver {"guest":null}']))
+    // The banner follows the daemon's frame, not the answer.
+    expect(controls()).toBeTruthy()
+    say(taken)
+    await settled(() => expect(controls()).toBeNull())
+    expect(screen.getByLabelText('Message Claude in yantra-web')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Send' })).toBeTruthy()
+  })
+
+  it.each([
+    ['a daemon that does not answer', () => Promise.reject(new TypeError('Failed to fetch')), 'The daemon did not answer.'],
+    ['a read-only session', () => new Response('this session is read-only: it reads the dashboard and changes nothing', { status: 403 }), 'read-only'],
+  ] as const)('draws %s on Take back as its own error, and the guest still drives', async (_why, put, sentence) => {
+    daemonAnswers(put as () => Response)
+    await attached()
+    say(driven)
+    fireEvent.click(await settled(() => screen.getByRole('button', { name: 'Take back' })))
+    const alert = await settled(() => within(controls()!).getByRole('alert'))
+    expect(within(alert).getByRole('heading', { name: 'The controls were not taken back' })).toBeTruthy()
+    expect(alert.textContent).toContain(sentence)
+    expect(screen.getByLabelText('Comment to Guest 1')).toBeTruthy()
+  })
+
+  it('keeps the words of a turn that crossed a pass, and says a guest has the controls', async () => {
+    await attached()
+    type('run the tests')
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    say(chatNotDriver)
+    say(driven)
+    const alert = await settled(() => screen.getByRole('heading', { name: 'A guest has the controls' }).closest('[role=alert]')!)
+    expect(alert.textContent).toContain('the message was not sent')
+    await settled(() => expect(screen.getByLabelText<HTMLTextAreaElement>('Comment to Guest 1').value).toBe('run the tests'))
+    // No turn started, so there is nothing to stop.
+    expect(screen.queryByRole('button', { name: 'Stop Claude' })).toBeNull()
+  })
+
+  it('forgets the guest when the socket reopens and the daemon says nothing of one', async () => {
+    await attached()
+    say(driven)
+    say(chatComment)
+    await settled(() => expect(controls()).toBeTruthy())
+    server.hangUp()
+    await settled(() => expect(server.asked).toHaveLength(2))
+    await settled(() => expect(controls()).toBeNull())
+    expect(screen.queryByRole('region', { name: 'Comments' })).toBeNull()
   })
 })

@@ -1,0 +1,65 @@
+/* The comments of a shared thread: a quiet tray above the field, on the guest
+   page and in the owner's dock. */
+.comments {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--m3-page-max-reading);
+  margin: 0 auto;
+  padding: 10px 16px;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-high);
+}
+
+/* About four comments, then it scrolls, so the conversation stays in view on a phone. */
+.comments__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 132px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  border-radius: var(--md-sys-shape-corner-extra-small);
+}
+
+.comments__one {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  transition: opacity var(--md-sys-motion-duration-default-effects) var(--md-sys-motion-spring-default-effects);
+
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+.comments__from {
+  flex: none;
+  font: var(--md-sys-typescale-emphasized-label-large);
+  letter-spacing: var(--md-sys-typescale-emphasized-label-large-tracking);
+  color: var(--md-sys-color-primary);
+}
+
+.comments__one[data-mine] .comments__from {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.comments__text {
+  min-width: 0;
+  font: var(--md-sys-typescale-body-medium);
+  letter-spacing: var(--md-sys-typescale-body-medium-tracking);
+  color: var(--md-sys-color-on-surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comments__one {
+    transition: none;
+  }
+}

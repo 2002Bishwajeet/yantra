@@ -97,6 +97,8 @@ export type Action =
   | { type: 'stopping' }
   /** The daemon refused the turn, so none is running. */
   | { type: 'refused' }
+  /** The daemon did not take the turn this page sent. A turn that runs keeps its state. */
+  | { type: 'unsent' }
   /** A reopened socket replays the thread from the start. */
   | { type: 'reset' }
   /** The daemon's list of queued turns, as it is now. */
@@ -113,6 +115,8 @@ export function reduce(timeline: Timeline, action: Action): Timeline {
       return timeline.turn === 'idle' ? timeline : { ...timeline, turn: 'stopping' }
     case 'refused':
       return { ...timeline, turn: 'idle' }
+    case 'unsent':
+      return timeline.turn === 'sent' ? { ...timeline, turn: 'idle' } : timeline
     case 'reset':
       return { ...empty, thread: timeline.thread, harness: timeline.harness }
     case 'queue':

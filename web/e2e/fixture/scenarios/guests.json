@@ -1,7 +1,7 @@
 {
   "extends": "busy",
   "guests": [
-    { "workspace": "yantra-web", "thread": "1a2b3c4d", "id": "0123456789abcdef0123456789abcdef", "opened": true, "since": 720, "left": 13680 },
+    { "workspace": "yantra-web", "thread": "1a2b3c4d", "id": "0123456789abcdef0123456789abcdef", "opened": true, "label": "Guest 1", "since": 720, "left": 13680 },
     { "workspace": "yantra-web", "thread": "1a2b3c4d", "id": "89abcdef0123456789abcdef01234567", "opened": false, "since": 60, "left": 1740 }
   ]
 }

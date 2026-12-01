@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ExternalLink, Share2, UserPlus } from 'lucide-react'
-import type { GuestInvite } from '@/api'
+import type { Guest, GuestInvite } from '@/api'
 import { Button } from '@/m3/button/Button'
 import { Copyable } from '@/m3/copyable/Copyable'
 import { Disclosure } from '@/m3/disclosure/Disclosure'
@@ -12,7 +12,7 @@ import { Num, Text } from '@/m3/text/Text'
 import { elapsed } from '@/screens/fleet/clock'
 import { Sheet } from '@/screens/settings/Sheet'
 import type { GuestSheet } from './Guests'
-import { told, useEndGuest, useGuests, useInvite } from './hooks'
+import { told, useDriver, useEndGuest, useGuests, useInvite } from './hooks'
 
 /** Where the owner shares the hub with a friend, once for each friend (ADR-0048 decision 1). */
 const ADMIN = 'https://login.tailscale.com/admin/machines'
@@ -169,13 +169,33 @@ function Shared(props: { url: string }) {
   )
 }
 
-/** Who drives and who watches, with *End* for each link and each visit. The
- *  list polls while the panel is open, so a guest who leaves goes from it. */
+/** Who drives and who watches, with *End* for each link and each visit, and
+ *  the controls: *Pass the controls* for a guest who watches, *Take back* for
+ *  the one who drives (ADR-0048 decision 6). The list polls while the panel is
+ *  open, so a guest who leaves goes from it. */
 function GuestsPanel(props: Opened & { onInvite: () => void }) {
   const { workspace, thread, open, onOpenChange, onInvite } = props
   const guests = useGuests(workspace, thread, open)
   const end = useEndGuest(workspace, thread)
+  const drive = useDriver(workspace, thread)
   const listed = guests.data
+  const driver = listed?.find((one) => one.driving)
+  const busy = end.isPending || drive.isPending
+  const controls = (guest: Guest) => {
+    // The controls go to the guest, or back to the owner from the guest who has them.
+    const to = guest.driving ? null : guest.id
+    const moving = drive.isPending && drive.variables === to
+    return (
+      <Button
+        aria-label={guest.driving ? `Take the controls back from ${guest.label}` : `Pass the controls to ${guest.label}`}
+        disabled={busy}
+        onClick={() => drive.mutate(to)}
+        variant="tonal"
+      >
+        {guest.driving ? (moving ? 'Taking back…' : 'Take back') : moving ? 'Passing…' : 'Pass the controls'}
+      </Button>
+    )
+  }
   return (
     <Sheet
       actions={
@@ -188,39 +208,43 @@ function GuestsPanel(props: Opened & { onInvite: () => void }) {
           </Button>
         </>
       }
-      description="You drive this thread. A guest watches until the visit ends."
+      description={
+        driver
+          ? `${driver.label} has the controls, and you approve each step. Take them back at any time.`
+          : 'You drive this thread. A guest watches, and sends messages only when you pass the controls.'
+      }
       onOpenChange={onOpenChange}
       open={open}
       title="Guests"
     >
       <div className="guests__sheet">
         <List aria-label="On this thread">
-          <ListItem headline={<Who name="You" state="running" word="Driving" />} />
+          <ListItem headline={<Who driving={!driver} name="You" />} />
           {listed?.map((guest) => (
             <ListItem
               headline={
-                guest.opened ? (
-                  <Who name="Guest" state="idle" word="Watching" />
-                ) : (
-                  <Who name="Guest link" state="unknown" word="Not opened" />
-                )
+                guest.opened ? <Who driving={guest.driving} name={guest.label ?? 'Guest'} /> : <Who name="Guest link" />
               }
               key={guest.id}
+              stack={guest.opened}
               supporting={<Num>{told(guest)}</Num>}
               trailing={
-                <Button
+                <>
+                  {guest.opened ? controls(guest) : null}
+                  <Button
                   aria-label={
                     guest.opened
                       ? `End the visit that began ${elapsed(guest.since)} ago`
                       : `End the link that you made ${elapsed(guest.since)} ago`
                   }
-                  disabled={end.isPending}
+                  disabled={busy}
                   onClick={() => end.mutate(guest.id)}
                   tone="error"
                   variant="text"
                 >
                   {end.isPending && end.variables === guest.id ? 'Ending…' : 'End'}
                 </Button>
+                </>
               }
             />
           ))}
@@ -234,18 +258,28 @@ function GuestsPanel(props: Opened & { onInvite: () => void }) {
           <ErrorSurface.Inline error={guests.error} reset={() => void guests.refetch()} title="The guests could not be read" />
         ) : null}
         {end.error ? <ErrorSurface.Inline error={end.error} title="The visit could not be ended" /> : null}
+        {drive.error ? (
+          <ErrorSurface.Inline
+            error={drive.error}
+            title={drive.variables === null ? 'The controls were not taken back' : 'The controls were not passed'}
+          />
+        ) : null}
       </div>
     </Sheet>
   )
 }
 
-/** A row's name with what that person or link is doing: a mark and a word, never colour alone. */
-function Who(props: { name: string; state: MarkState; word: string }) {
+/** A row's name with what that person is doing: a mark and a word, never colour alone.
+ *  No `driving` is a link that nobody opened. */
+function Who(props: { name: string; driving?: boolean }) {
+  const { name, driving } = props
+  const [state, word]: [MarkState, string] =
+    driving === undefined ? ['unknown', 'Not opened'] : driving ? ['running', 'Driving'] : ['idle', 'Watching']
   return (
     <span className="guests__who">
-      {props.name}
-      <State size="small" state={props.state}>
-        {props.word}
+      {name}
+      <State size="small" state={state}>
+        {word}
       </State>
     </span>
   )

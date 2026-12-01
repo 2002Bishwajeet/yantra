@@ -39,6 +39,9 @@ import { Button } from '@/m3/button/Button'
 import { Copyable } from '@/m3/copyable/Copyable'
 import { ErrorSurface } from '@/m3/error-surface/ErrorSurface'
 import { EmptyState } from '@/m3/empty-state/EmptyState'
+import { Comments } from '@/multiplayer/Comments'
+import { Handover } from '@/multiplayer/Handover'
+import { partsOf, tooLong } from '@/multiplayer/shared'
 import { BackgroundWork } from './BackgroundWork'
 import { appendToDraft } from './diff/comment'
 import { branchData, type DiffState } from './diff/data'
@@ -61,6 +64,7 @@ import {
 import { PendingApproval } from './PendingApproval'
 import { PendingQuestion } from './PendingQuestion'
 import { PlanToggle } from './PlanToggle'
+import { Queued } from './Queued'
 import { RunAsOwner } from './RunAsOwner'
 import { Said } from './Said'
 import { TerminalDrawer } from './TerminalDrawer'
@@ -163,7 +167,9 @@ export function Chat(props: ChatProps) {
   const where = target.kind === 'home' ? target.machine : target.workspace
   const machine = target.kind === 'home' ? target.machine : (workspace?.machine ?? '')
   const chat = useChat(target, thread, onThread)
-  const { timeline, error, link } = chat
+  const { timeline, shared, error, link } = chat
+  // ADR-0048 decision 6: while a guest has the controls, the field sends a comment.
+  const guest = shared.driver
   // ADR-0045: an offline or gone thread opens read-only; ChatHeader reads the list that says so.
   const [readOnly, setReadOnly] = useState<string | null>(null)
   const [draft, setDraft, recallInto] = useDraft(home && !timeline.thread ? `home:${where}` : draftId(where, timeline.thread), initialDraft)
@@ -225,6 +231,8 @@ export function Chat(props: ChatProps) {
   const lastSent = useRef('')
   useEffect(() => {
     if (error?.kind === 'notLoggedIn' && timeline.entries.length === 0) setDraft((now) => now || lastSent.current)
+    // A guest got the controls as the turn left, and the daemon did not take it.
+    if (error?.kind === 'notDriver') setDraft((now) => now || lastSent.current)
   }, [error, timeline.entries.length, setDraft])
   const { images, add, remove, clear } = useImages(chat.attach, link)
   const [dropping, setDropping] = useState(false)
@@ -298,7 +306,16 @@ export function Chat(props: ChatProps) {
       .join('\n')
   const text = compose(draft)
 
+  const note = draft.trim()
   const sendWords = (words: string) => {
+    if (guest) {
+      const said = words.trim()
+      if (said !== '' && !tooLong(said) && chat.comment(said)) {
+        recalled.current = null
+        setDraft('')
+      }
+      return
+    }
     const out = compose(words)
     if (out === '' || uploading) return
     const claude = harness === 'claude'
@@ -381,20 +398,29 @@ export function Chat(props: ChatProps) {
     setCaret(to)
   }, [draft])
 
-  const answering = `${agent} is answering. A message you queue is sent when it ends.`
+  const answering = guest
+    ? `${agent} is answering ${guest}. A comment starts nothing.`
+    : `${agent} is answering. A message you queue is sent when it ends.`
   const cannotSend =
     readOnly ??
     (link !== 'open'
       ? 'The chat is not connected, so nothing can be sent.'
-      : uploading
-        ? 'An image is still uploading. Send once it is attached.'
-        : text === ''
-          ? 'Type a message to send it.'
-          : null)
+      : guest
+        ? note === ''
+          ? 'Type a comment to send it.'
+          : tooLong(note)
+            ? 'This comment is over 16 KiB. Shorten it to send it.'
+            : null
+        : uploading
+          ? 'An image is still uploading. Send once it is attached.'
+          : text === ''
+            ? 'Type a message to send it.'
+            : null)
 
-  // Stop drops the queue too, so its text comes back to an empty field.
+  // Stop drops the queue too, so the owner's own text comes back to an empty field. A guest's does not.
   const stop = () => {
-    if (timeline.queued.length > 0) setDraft((now) => now || timeline.queued.join('\n\n'))
+    const mine = timeline.queued.flatMap(partsOf).flatMap((part) => (part.from === null ? [part.text] : []))
+    if (mine.length > 0) setDraft((now) => now || mine.join('\n\n'))
     chat.stop()
   }
 
@@ -527,7 +553,9 @@ export function Chat(props: ChatProps) {
                     ? "The branch's changes could not be read"
                     : error.kind === 'stopTask'
                       ? 'The background task could not be stopped'
-                      : 'The chat could not go on'
+                      : error.kind === 'notDriver'
+                        ? 'A guest has the controls'
+                        : 'The chat could not go on'
             }
           />
         ) : null}
@@ -537,16 +565,9 @@ export function Chat(props: ChatProps) {
           onStopAll={chat.stopAll}
           tasks={timeline.background}
         />
-        {timeline.queued.length > 0 ? (
-          <section aria-label="Queued messages" className="chat__queued">
-            <p className="chat__queued-title">Queued, sends when {agent} ends</p>
-            <ul>
-              {timeline.queued.map((queued, n) => (
-                <li key={`${n}:${queued}`}>{queued}</li>
-              ))}
-            </ul>
-          </section>
-        ) : null}
+        <Queued agent={agent} texts={timeline.queued} />
+        <Comments comments={shared.comments} me="Owner" />
+        {guest && !home && timeline.thread ? <Handover guest={guest} thread={timeline.thread} workspace={where} /> : null}
         {trigger ? (
           <MentionMenu
             active={at}
@@ -616,7 +637,7 @@ export function Chat(props: ChatProps) {
             aria-autocomplete="list"
             aria-controls={trigger ? menu : undefined}
             aria-expanded={trigger !== null}
-            aria-label={`Message ${agent} in ${where}`}
+            aria-label={guest ? `Comment to ${guest}` : `Message ${agent} in ${where}`}
             disabled={link === 'closed' || readOnly !== null}
             enterSends={enterSends}
             onChange={(event) => {
@@ -633,7 +654,11 @@ export function Chat(props: ChatProps) {
               add(event.clipboardData.files)
             }}
             onSend={send}
-            placeholder={placeholder({ link, waiting: timeline.requests.length > 0, agent, retryable: error?.retryable })}
+            placeholder={
+              guest && link === 'open'
+                ? `Comment to ${guest}`
+                : placeholder({ link, waiting: timeline.requests.length > 0, agent, retryable: error?.retryable })
+            }
             ref={box}
             role="combobox"
             value={draft}
@@ -643,12 +668,18 @@ export function Chat(props: ChatProps) {
               <>
                 <ContextRing usage={timeline.usage} />
                 <PrimaryAction
-                  label="Send"
-                  pending={uploading}
+                  label={guest ? 'Send comment' : 'Send'}
+                  pending={uploading && !guest}
                   reason={cannotSend}
                   running={
                     busy
-                      ? { agent, stopping: timeline.turn === 'stopping', onStop: stop, reason: answering, queues: true }
+                      ? {
+                          agent,
+                          stopping: timeline.turn === 'stopping',
+                          onStop: stop,
+                          reason: answering,
+                          queues: guest ? 'Send comment' : true,
+                        }
                       : null
                   }
                 />

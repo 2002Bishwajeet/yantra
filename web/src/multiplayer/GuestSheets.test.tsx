@@ -11,6 +11,7 @@ import { GuestSheets } from './GuestSheets'
 afterEach(() => vi.unstubAllGlobals())
 
 const [visit, link] = contract.guests
+const driving = { ...visit!, driving: true }
 const URL = contract.guestInvited.url
 const CODE = URL.split('/').pop()!
 const HEX = /[0-9a-f]{32}/
@@ -208,10 +209,65 @@ describe('the guest panel', () => {
     await waitFor(() => expect(within(list).getAllByRole('listitem')).toHaveLength(3))
     const rows = within(list).getAllByRole('listitem')
     expect(rows[0]!.textContent).toBe('YouDriving')
-    expect(rows[1]!.textContent).toBe('GuestWatchingJoined 12m ago · ends in 3h 48mEnd')
+    expect(rows[1]!.textContent).toBe('Guest 1WatchingJoined 12m ago · ends in 3h 48mPass the controlsEnd')
     expect(rows[2]!.textContent).toBe('Guest linkNot openedOpens for 29m moreEnd')
     expect(panel.textContent).not.toMatch(HEX)
     expect(within(rows[0]!).queryByRole('button')).toBeNull()
+  })
+
+  it('passes the controls to a guest who watches, and the rows follow', async () => {
+    const asked = daemon([[200, contract.guests], [200, [driving, link]]], [204])
+    show('panel')
+    const panel = await screen.findByRole('dialog', { name: 'Guests' })
+    expect(panel.textContent).toContain('You drive this thread.')
+    // A link nobody opened has nobody to drive.
+    expect(await within(panel).findAllByRole('button', { name: /^Pass the controls/ })).toHaveLength(1)
+    fireEvent.click(within(panel).getByRole('button', { name: 'Pass the controls to Guest 1' }))
+
+    const list = within(panel).getByRole('list', { name: 'On this thread' })
+    await waitFor(() => expect(within(list).getAllByRole('listitem')[0]!.textContent).toBe('YouWatching'))
+    expect(within(list).getAllByRole('listitem')[1]!.textContent).toBe('Guest 1DrivingJoined 12m ago · ends in 3h 48mTake backEnd')
+    expect(writes(asked)).toEqual([`PUT /api/workspaces/site/threads/a1/driver {"guest":"${visit!.id}"}`])
+    expect(panel.textContent).toContain('Guest 1 has the controls, and you approve each step.')
+    expect(screen.queryByRole('button', { name: /^Pass the controls/ })).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('takes the controls back from the guest who drives', async () => {
+    const asked = daemon([[200, [driving, link]], [200, contract.guests]], [204])
+    show('panel')
+    fireEvent.click(await screen.findByRole('button', { name: 'Take the controls back from Guest 1' }))
+
+    expect(await screen.findByRole('button', { name: 'Pass the controls to Guest 1' })).toBeTruthy()
+    expect(writes(asked)).toEqual(['PUT /api/workspaces/site/threads/a1/driver {"guest":null}'])
+    const rows = within(screen.getByRole('list', { name: 'On this thread' })).getAllByRole('listitem')
+    expect(rows[0]!.textContent).toBe('YouDriving')
+  })
+
+  it.each([
+    ['no daemon', 'offline', 'The daemon did not answer.'],
+    ['a read-only session', [403, READ_ONLY], READ_ONLY_SENTENCE],
+    ['a visit that ended', [404, 'no guest visit to this session has that id'], 'no guest visit to this session has that id'],
+  ] as [string, Reply, string][])('draws %s on Pass the controls as its own error', async (_why, reply, sentence) => {
+    daemon([[200, contract.guests]], reply)
+    show('panel')
+    fireEvent.click(await screen.findByRole('button', { name: 'Pass the controls to Guest 1' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByRole('heading', { name: 'The controls were not passed' })).toBeTruthy()
+    expect(alert.textContent).toContain(sentence)
+    expect(screen.getByText('Driving')).toBeTruthy()
+  })
+
+  it('draws a failed Take back as its own error, and the guest still drives', async () => {
+    daemon([[200, [driving]]], 'offline')
+    show('panel')
+    fireEvent.click(await screen.findByRole('button', { name: 'Take the controls back from Guest 1' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByRole('heading', { name: 'The controls were not taken back' })).toBeTruthy()
+    expect(within(alert).getByText('The daemon did not answer.')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Take the controls back from Guest 1' })).toBeTruthy()
   })
 
   it('names each End button by its row', async () => {

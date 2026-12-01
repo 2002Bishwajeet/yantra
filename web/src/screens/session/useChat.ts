@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useReducer, useRef, useState } from 'react'
+import { alone, share } from '@/multiplayer/shared'
 import { AttachError, ChatError, chatAddress, openChat, type ChatSocket, type ChatTarget } from '@/api/chat'
 import type { ChatBranchDiff, Decision } from '@/api/thread'
 import { DiffError } from './diff/errors'
@@ -24,6 +25,8 @@ export function useChat(target: ChatTarget, thread: string | undefined, onThread
   const home = target.kind === 'home'
   const name = target.kind === 'home' ? target.machine : target.workspace
   const [timeline, dispatch] = useReducer(reduce, thread, (id): Timeline => ({ ...empty, thread: id ?? null }))
+  // Who has the controls and the comments, while the thread has a guest (ADR-0048 decision 6).
+  const [shared, tell] = useReducer(share, alone)
   const [error, setError] = useState<ChatError | null>(null)
   const [link, setLink] = useState<Link>('connecting')
   const [opened, reopen] = useState(0)
@@ -41,6 +44,7 @@ export function useChat(target: ChatTarget, thread: string | undefined, onThread
     const live = openChat((after) => chatAddress(home ? { kind: 'home', machine: name } : { kind: 'workspace', workspace: name }, attach.current, after), {
       onOpen: () => {
         setLink('open')
+        tell({ type: 'open' })
         // A diff asked on a dropped socket got no reply (ADR-0035), so it is asked again.
         if (asking.current && !live.diff()) settle(new DiffError('notOpen'))
       },
@@ -55,6 +59,8 @@ export function useChat(target: ChatTarget, thread: string | undefined, onThread
         dispatch({ type: 'event', event })
       },
       onQueue: (queue) => dispatch({ type: 'queue', texts: queue.texts }),
+      onComment: (comment) => tell({ type: 'comment', comment }),
+      onDriver: (driver) => tell({ type: 'driver', label: driver.label }),
       onBranchDiff: (diff) => {
         asking.current = false
         setBranch({ state: 'ready', diff })
@@ -78,6 +84,8 @@ export function useChat(target: ChatTarget, thread: string | undefined, onThread
         // answer the daemon already took is a badFrame while the agent still runs.
         // A turn whose first checkpoint failed never starts.
         if (failure.kind === 'unreachable' || failure.kind === 'checkpoint') dispatch({ type: 'refused' })
+        // A guest has the controls, so the turn this tab sent did not start. A guest's own turn runs on.
+        if (failure.kind === 'notDriver') dispatch({ type: 'unsent' })
         // A missing login fails every turn the same way until a person logs
         // in, so the composer waits for Retry.
         if (
@@ -101,8 +109,15 @@ export function useChat(target: ChatTarget, thread: string | undefined, onThread
 
   return {
     timeline,
+    shared,
     error,
     link,
+    /** A comment to the guests, which starts no turn; `false` when the socket is not open. */
+    comment: (text: string) => {
+      if (!socket.current?.comment(text)) return false
+      setError(null)
+      return true
+    },
     send: (...turn: Parameters<ChatSocket['send']>) => {
       if (!socket.current?.send(...turn)) return false
       setError(null)

@@ -1,10 +1,12 @@
 import { Disclosure } from '@/m3/disclosure/Disclosure'
 import { Eyebrow } from '@/m3/text/Text'
+import { partsOf } from '@/multiplayer/shared'
 import { ChatMarkdown } from './markdown/ChatMarkdown'
 import type { Message } from './timeline'
 
 /** One message of the timeline. `you` names who wrote the prompts, for a
- *  reader who is not that person. No `worktree` draws no editor link. */
+ *  reader who is not that person. A guest's turn draws under the guest's
+ *  label, not as the element the agent got. No `worktree` draws no editor link. */
 export function Said(props: {
   message: Message
   agent: string
@@ -20,19 +22,25 @@ export function Said(props: {
       </Disclosure>
     )
   }
+  if (message.who === 'you') {
+    return partsOf(message.text).map((part, n) => (
+      <article className="turn" data-guest={part.from ? '' : undefined} data-who="you" key={n}>
+        <header className="turn__head">
+          <Eyebrow>{part.from ?? you ?? 'you'}</Eyebrow>
+        </header>
+        <p className="turn__text">{part.text}</p>
+      </article>
+    ))
+  }
   return (
-    <article className="turn" data-who={message.who}>
+    <article className="turn" data-who="agent">
       <header className="turn__head">
-        <Eyebrow>{message.who === 'agent' ? agent : (you ?? message.who)}</Eyebrow>
+        <Eyebrow>{agent}</Eyebrow>
       </header>
-      {message.who === 'you' ? (
-        <p className="turn__text">{message.text}</p>
-      ) : (
-        // ADR-0026 decision 4: GFM, sanitised, and no raw HTML is parsed.
-        <div className="turn__text chat__markdown">
-          <ChatMarkdown machine={machine} text={message.text} worktree={worktree} />
-        </div>
-      )}
+      {/* ADR-0026 decision 4: GFM, sanitised, and no raw HTML is parsed. */}
+      <div className="turn__text chat__markdown">
+        <ChatMarkdown machine={machine} text={message.text} worktree={worktree} />
+      </div>
     </article>
   )
 }

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type { Guest, GuestInvite, GuestInvited } from '@/api'
+import type { Guest, GuestDrive, GuestInvite, GuestInvited } from '@/api'
 import { fetchJson, fields, json, type Shape } from '@/api/client'
 import { isApiError, type ApiError } from '@/api/errors'
 import { keys } from '@/api/keys'
@@ -56,6 +56,18 @@ export function useEndGuest(workspace: string, thread: string) {
       }
     },
     onSuccess: () => client.invalidateQueries({ queryKey: keys.guests(workspace, thread) }),
+  })
+}
+
+/** *Pass the controls* and *Take back*: `PUT …/driver` with a visit's id, or
+ *  `null` for the owner (ADR-0048 decision 6). A 404 is a visit that ended,
+ *  so the list is read again whether it worked or not. */
+export function useDriver(workspace: string, thread: string) {
+  const client = useQueryClient()
+  return useMutation<void, ApiError, string | null>({
+    mutationFn: (guest) =>
+      fetchJson<void>(on(workspace, thread, 'driver'), { method: 'PUT', ...json({ guest } satisfies GuestDrive) }),
+    onSettled: () => client.invalidateQueries({ queryKey: keys.guests(workspace, thread) }),
   })
 }
 
