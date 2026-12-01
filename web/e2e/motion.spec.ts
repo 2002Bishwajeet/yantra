@@ -132,12 +132,17 @@ test.describe('route changes with motion', () => {
 const watchPseudos = (page: Parameters<typeof scenario>[0]) =>
   page.addInitScript(() => {
     const seen: string[] = []
-    Object.assign(window, { pseudos: seen })
+    const named: string[] = []
+    Object.assign(window, { pseudos: seen, animated: named })
     const start = document.startViewTransition.bind(document)
     document.startViewTransition = ((arg: unknown) => {
       const run = start(arg as never)
       void run.ready.then(() => {
-        for (const a of document.getAnimations()) seen.push((a.effect as KeyframeEffect).pseudoElement ?? '')
+        for (const a of document.getAnimations()) {
+          const pseudo = (a.effect as KeyframeEffect).pseudoElement ?? ''
+          seen.push(pseudo)
+          named.push(`${pseudo} ${(a as CSSAnimation).animationName ?? ''}`)
+        }
       })
       return run
     }) as typeof document.startViewTransition
@@ -161,6 +166,39 @@ test.describe('a tab change from a page under another tab', () => {
     const pseudos = await page.evaluate(() => (window as unknown as { pseudos: string[] }).pseudos)
     expect(pseudos.filter((name) => /\(root\)/.test(name))).toEqual([])
     expect(pseudos.some((name) => name.includes('(shell-main)'))).toBe(true)
+  })
+})
+
+/** Y-847: which keyframes the slot runs for a pushed page and for a move back.
+ *  Runs in WebKit too (web.yml), the browser of the owner's phone. */
+test.describe('a pushed page and a move back', () => {
+  test.use({ reducedMotion: 'no-preference' })
+
+  test('slide on a phone, fade through on a wide screen, and never animate the root', async ({ page, size }) => {
+    test.skip(size === 'tablet', 'the phone and the desktop are the two ends')
+    await scenario(page, 'busy')
+    await watchPseudos(page)
+    await goMachines(page, size)
+    const animated = () => page.evaluate(() => (window as unknown as { animated: string[] }).animated)
+    const settle = () => page.waitForFunction(() => document.getAnimations().length === 0)
+    const mark = (await animated()).length
+    await page.locator('a[href^="/m/"]').first().click()
+    await expect(page.getByRole('heading', { level: 1 })).not.toHaveText('Machines')
+    await settle()
+    const forward = (await animated()).slice(mark)
+    const afterForward = mark + forward.length
+    await page.goBack()
+    await expect(page.getByRole('heading', { level: 1, name: 'Machines' })).toBeVisible()
+    await settle()
+    const back = (await animated()).slice(afterForward)
+    const [out, into] = size === 'phone' ? ['shell-axis-out-', 'shell-axis-in-'] : ['shell-tab-out', 'shell-tab-in']
+    const suffix = (direction: string) => (size === 'phone' ? direction : '')
+    for (const [seen, direction] of [[forward, 'forward'], [back, 'back']] as const) {
+      expect(seen).toContain(`::view-transition-old(shell-main) ${out}${suffix(direction)}`)
+      expect(seen).toContain(`::view-transition-new(shell-main) ${into}${suffix(direction)}`)
+      expect(seen.filter((name) => name.includes('(root)'))).toEqual([])
+      if (size !== 'phone') expect(seen.filter((name) => /shell-axis/.test(name))).toEqual([])
+    }
   })
 })
 
