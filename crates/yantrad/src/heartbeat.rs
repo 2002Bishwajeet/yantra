@@ -137,7 +137,8 @@ pub struct Facts {
 
 impl Default for Fleet {
     fn default() -> Self {
-        let chats = crate::chat::Registry::default();
+        let guests = crate::guest::Leases::default();
+        let chats = crate::chat::Registry::default().seating(guests.clone());
         Self {
             model: Model::default(),
             beats: Beats::default(),
@@ -172,7 +173,7 @@ impl Default for Fleet {
             look_at_agents: Arc::default(),
             look_at_release: Arc::default(),
             carry: crate::carry::Slots::default(),
-            guests: crate::guest::Leases::default(),
+            guests,
             push: None,
         }
     }

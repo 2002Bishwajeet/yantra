@@ -667,7 +667,7 @@ pub fn wrap(room: &str, message: &Message) -> String {
         attribute(&message.from),
         message.seq,
         message.budget,
-        body(&message.text),
+        escaped(&message.text, "room"),
     )
 }
 
@@ -679,15 +679,16 @@ fn attribute(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn body(text: &str) -> String {
+/// `text` with every `<tag` and `</tag` escaped, in any case.
+pub(crate) fn escaped(text: &str, tag: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for (at, c) in text.char_indices() {
         let rest = text.as_bytes().get(at + 1..).unwrap_or_default();
         let rest = rest.strip_prefix(b"/").unwrap_or(rest);
         if c == '<'
             && rest
-                .get(..4)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case(b"room"))
+                .get(..tag.len())
+                .is_some_and(|named| named.eq_ignore_ascii_case(tag.as_bytes()))
         {
             out.push_str("&lt;");
         } else {

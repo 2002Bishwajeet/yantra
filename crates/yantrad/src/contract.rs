@@ -20,7 +20,8 @@
 //! *browser* writes and the daemon reads (Y-129). `satisfies` checks the same
 //! thing about it, which is that the two sides spell one message identically;
 //! that the daemon then accepts it is [`crate::terminal`]'s own test.
-//! `guestInvite` and `guestJoin` travel the same way (Y-841).
+//! `guestInvite` and `guestJoin` travel the same way (Y-841), and so does
+//! `guestDrive` (Y-843).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,6 +64,8 @@ import type {
   Carried,
   ChatAttached,
   ChatBranchDiff,
+  ChatComment,
+  ChatDriver,
   ChatFailure,
   ChatFrame,
   ChatNotAttached,
@@ -76,6 +79,7 @@ import type {
   Device,
   Event,
   Guest,
+  GuestDrive,
   GuestInvite,
   GuestInvited,
   GuestJoin,

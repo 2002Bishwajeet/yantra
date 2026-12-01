@@ -23,10 +23,10 @@
 //! `cancel` frame and the thread's removal stop a turn. `?after=` is the last
 //! cursor the browser drew, and the socket sends only the events after it.
 //!
-//! The browser sends seven frames, `turn`, `answer`, `cancel`, `revert`,
-//! `diff`, `stopTask` and `stopAll`, and one turn runs at a time in a thread,
-//! across every tab and every restart. The daemon sends [`ThreadEvent`]s and
-//! one typed [`Failure`].
+//! The browser sends eight frames, `turn`, `answer`, `cancel`, `revert`,
+//! `diff`, `stopTask`, `stopAll` and `comment`, and one turn runs at a time in
+//! a thread, across every tab and every restart. The daemon sends
+//! [`ThreadEvent`]s and one typed [`Failure`].
 //!
 //! **A Claude keeper holds the thread, not the turn** ([ADR-0041]). A
 //! background task outlives its turn, and its end opens a wake turn that gets
@@ -81,10 +81,19 @@
 //! deletes it with the thread. The daemon writes nothing of it to disk.
 //!
 //! **A guest watches through [`watch`]** ([ADR-0048] decision 4, Y-842): the
-//! same socket loop behind a [`Watcher`], which hears a ping and nothing
-//! else, and which sends the daemon's own words with no machine, account or
-//! command. A guest socket is not somebody attached, so a request that only a
-//! guest sees still notifies the owner.
+//! same socket loop behind a [`Watcher`], which hears a ping, a `turn` and a
+//! `comment` and nothing else, and which sends the daemon's own words with no
+//! machine, account or command. A guest socket is not somebody attached, so a
+//! request that only a guest sees still notifies the owner.
+//!
+//! **One [`Person`] drives a thread** ([ADR-0048] decision 6, Y-843). The
+//! lease store says who: the owner, until the owner passes the controls to a
+//! guest. A `turn` from anybody else gets `notDriver`. A guest's turn keeps
+//! only its text, inside [`lease::said`]'s element, and it runs as
+//! `supervised`, so the owner answers each request. A `comment` starts
+//! nothing. Every socket of a thread with a live lease gets a
+//! [`DriverFrame`] and each [`CommentFrame`], on attach and on each change.
+//! Neither is journalled.
 //!
 //! **An upgrade is a `GET`**, so [`allowed`] is called by name before it, as
 //! in [`crate::terminal`]. Q5 holds: the socket's lifecycle is logged, and not
@@ -131,6 +140,7 @@ use yantra_core::ssh::{self, Exec as _, Ssh};
 use yantra_core::thread::{self, Place};
 use yantra_core::tmux::Tmux;
 use yantra_core::workspace::{self, Workspace};
+use yantra_multiplayer::lease::{self, Identity};
 use yantra_multiplayer::{Woke, room};
 
 use crate::passkey::AgentToken;
@@ -151,8 +161,10 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(60);
 const CLAUDE_NOT_LOGGED_IN: &str = "Not logged in";
 /// The largest image a frame carries, above a 10 MB screenshot.
 const IMAGE_LIMIT: usize = 16 * 1024 * 1024;
-/// A guest sends pings, so its socket takes no frame near an image's size.
-const GUEST_FRAME: usize = 1024;
+/// A guest sends pings, comments and turns of at most [`room::TEXT_LIMIT`]
+/// bytes of text, which JSON may double. Its socket takes no frame near an
+/// image's size.
+const GUEST_FRAME: usize = 4 * room::TEXT_LIMIT;
 /// How long one image may take to land. Meanwhile no frame is read.
 const PUT_WITHIN: Duration = Duration::from_secs(60);
 /// How long the socket's close waits for its images to be removed.
@@ -250,7 +262,7 @@ fn served<M: Machine>(
     sized(upgrade).on_upgrade(move |mut socket| async move {
         match machine() {
             Ok(machine) => {
-                let talk = converse(Arc::new(machine), &name, query, &mut socket);
+                let talk = converse(Arc::new(machine), &name, query, &Person::Owner, &mut socket);
                 until_revoked(revoked, talk).await;
             }
             Err(said) => {
@@ -273,13 +285,14 @@ async fn close(socket: &mut WebSocket) {
     .await;
 }
 
-/// Upgrades to a guest's view of `thread`, until `ended` says its lease is
+/// Upgrades to `guest`'s view of `thread`, until `ended` says its lease is
 /// over (ADR-0048 decision 4). The thread is the lease's, and the query gives
 /// only `?after=`.
 pub(crate) fn watch(
     upgrade: WebSocketUpgrade,
     registry: Registry,
     thread: room::Thread,
+    guest: Person,
     uri: &Uri,
     ended: impl Future<Output = ()> + Send + 'static,
 ) -> Response {
@@ -290,7 +303,15 @@ pub(crate) fn watch(
         .on_upgrade(move |mut socket| async move {
             match Fleet::of(&thread.workspace, registry) {
                 Ok(machine) => {
-                    watching(Arc::new(machine), &thread, after, ended, &mut socket).await;
+                    watching(
+                        Arc::new(machine),
+                        &thread,
+                        &guest,
+                        after,
+                        ended,
+                        &mut socket,
+                    )
+                    .await;
                 }
                 Err(said) => {
                     tracing::warn!("chat {}: {said}", thread.workspace);
@@ -308,6 +329,7 @@ pub(crate) fn watch(
 async fn watching<M: Machine, P: Peer>(
     machine: Arc<M>,
     thread: &room::Thread,
+    guest: &Person,
     after: Option<String>,
     ended: impl Future<Output = ()>,
     peer: &mut P,
@@ -319,9 +341,9 @@ async fn watching<M: Machine, P: Peer>(
         thread: Some(thread.thread.clone()),
         after,
     };
-    let mut guest = Watcher(peer);
+    let mut peer = Watcher(peer);
     tokio::select! {
-        () = converse(machine, &thread.workspace, query, &mut guest) => {}
+        () = converse(machine, &thread.workspace, query, guest, &mut peer) => {}
         () = ended => tracing::info!("chat {}: a guest's visit ended", thread.workspace),
     }
 }
@@ -433,8 +455,24 @@ enum Frame {
     },
     /// Stops the turn and every background task, and closes the keeper.
     StopAll,
+    /// A note to everybody on the thread. It starts nothing, and it names
+    /// no sender: the daemon writes the label (ADR-0048 decision 6).
+    Comment {
+        text: String,
+    },
     /// A browser cannot send a protocol ping, so it sends this and waits for a [`Pong`].
     Ping,
+}
+
+/// Who is on a socket: the owner, or a guest by its lease.
+pub(crate) enum Person {
+    Owner,
+    Guest {
+        /// The lease's id, for the log.
+        id: String,
+        token: String,
+        identity: Identity,
+    },
 }
 
 /// The answer to [`Frame::Ping`]. It proves the socket is alive, nothing more.
@@ -551,6 +589,30 @@ impl QueueFrame {
     }
 }
 
+/// One comment on a thread, under the label the daemon wrote. Like
+/// [`QueueFrame`], it is no journalled event.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentFrame {
+    #[serde(rename = "type")]
+    tag: &'static str,
+    thread_id: String,
+    seq: u64,
+    from: String,
+    text: String,
+}
+
+/// Who has the controls of a thread: a guest's label, or `null` for the
+/// owner. It is no journalled event.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DriverFrame {
+    #[serde(rename = "type")]
+    tag: &'static str,
+    thread_id: String,
+    label: Option<String>,
+}
+
 /// The browser sends no `interaction` for a build turn.
 #[cfg(test)]
 fn is_build(interaction: &Interaction) -> bool {
@@ -569,6 +631,9 @@ struct Next {
     /// A room's turn, which keeps the model, effort and context length the
     /// thread runs with.
     room: bool,
+    /// A guest's turn, or one that holds a guest's text. It keeps them too,
+    /// and it runs as `supervised` (ADR-0048 decision 7).
+    guest: bool,
 }
 
 impl Next {
@@ -585,13 +650,21 @@ impl Next {
 }
 
 /// The held turns as one: their texts joined with a blank line, with the last one's modes,
-/// model, effort and context length.
+/// model, effort and context length. One that holds a guest's text runs as `supervised`,
+/// whoever sent the last turn.
 fn joined(mut next: Vec<Next>) -> Option<Next> {
     let last = next.pop()?;
+    let guest = last.guest || next.iter().any(|next| next.guest);
     let mut texts: Vec<String> = next.into_iter().map(|next| next.text).collect();
     texts.push(last.text);
     Some(Next {
         text: texts.join("\n\n"),
+        mode: if guest {
+            PermissionMode::Supervised
+        } else {
+            last.mode
+        },
+        guest,
         ..last
     })
 }
@@ -626,6 +699,8 @@ enum Kind {
     Diff,
     /// A background task could not be stopped.
     StopTask,
+    /// A turn from somebody who does not have the controls (ADR-0048 decision 6).
+    NotDriver,
 }
 
 fn failure(kind: Kind, said: impl Into<String>) -> Failure {
@@ -1692,6 +1767,11 @@ pub struct Registry {
     store: Option<Store>,
     /// Mints each Claude turn's agent token (ADR-0044 decision 12).
     passkeys: Option<crate::passkey::Passkeys>,
+    /// The guest leases, which say who drives a thread and keep its comments
+    /// (ADR-0048 decision 6). Never locked together with `held`.
+    leases: crate::guest::Leases,
+    /// Bumped when a thread's driver or comments change.
+    seated: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -1771,7 +1851,25 @@ impl Registry {
             changed: watch::Sender::default(),
             store: None,
             passkeys: None,
+            leases: crate::guest::Leases::default(),
+            seated: watch::Sender::default(),
         }
+    }
+
+    /// This registry, whose threads ask `leases` who drives.
+    #[must_use]
+    pub fn seating(mut self, leases: crate::guest::Leases) -> Self {
+        self.leases = leases;
+        self
+    }
+
+    fn leases(&self) -> MutexGuard<'_, lease::Leases> {
+        crate::guest::lock(&self.leases)
+    }
+
+    /// Tells every socket to read its thread's driver and comments again.
+    pub(crate) fn reseat(&self) {
+        bump(&self.seated);
     }
 
     /// This registry, whose threads keep their sessions in `store` first.
@@ -2527,9 +2625,10 @@ impl Peer for WebSocket {
     }
 }
 
-/// A guest's end of the socket (ADR-0048 decision 4). It hears a ping and
-/// nothing else, so a guest starts, answers, stops and reverts nothing. The
-/// daemon's own words reach it through [`for_guest`].
+/// A guest's end of the socket (ADR-0048 decisions 4 and 6). It hears a
+/// ping, a `turn` and a `comment` and nothing else, so a guest answers, stops
+/// and reverts nothing, and [`heard_frame`] decides whether its turn starts.
+/// The daemon's own words reach it through [`for_guest`].
 struct Watcher<'a, P>(&'a mut P);
 
 impl<P: Peer> Peer for Watcher<'_, P> {
@@ -2537,7 +2636,12 @@ impl<P: Peer> Peer for Watcher<'_, P> {
         loop {
             match self.0.hear().await? {
                 Heard::Pong => return Some(Heard::Pong),
-                Heard::Text(text) if matches!(serde_json::from_str(&text), Ok(Frame::Ping)) => {
+                Heard::Text(text)
+                    if matches!(
+                        serde_json::from_str(&text),
+                        Ok(Frame::Ping | Frame::Turn { .. } | Frame::Comment { .. })
+                    ) =>
+                {
                     return Some(Heard::Text(text));
                 }
                 // Dropped with no reply, so the answer says nothing of the thread.
@@ -2575,10 +2679,11 @@ fn for_guest(text: String) -> String {
                 "the agent is not logged in, and only the owner can log it in",
             ),
             Kind::Busy => (kind, "a turn is running"),
-            Kind::BadFrame => (kind, "a guest watches and sends nothing"),
+            Kind::BadFrame => (kind, "the message could not be sent"),
             Kind::Checkpoint => (kind, "the turn's changes could not be kept"),
             Kind::Diff => (kind, "the changes could not be read"),
             Kind::StopTask => (kind, "a background task could not be stopped"),
+            Kind::NotDriver => (kind, "the owner has the controls"),
         };
         return serde_json::json!({"type": "error", "kind": kind, "said": said}).to_string();
     }
@@ -2602,6 +2707,14 @@ struct Here {
 }
 
 impl Here {
+    /// The thread as a lease names it.
+    fn thread(&self, workspace: &str) -> room::Thread {
+        room::Thread {
+            workspace: workspace.to_owned(),
+            thread: thread::name(&self.place).to_owned(),
+        }
+    }
+
     /// `continues` is the browser's cursor when what follows continues from
     /// it. Without one a whole replay follows, and the browser starts over.
     fn started(&self, continues: Option<&Cursor>) -> ThreadEvent {
@@ -2623,10 +2736,14 @@ async fn converse<M: Machine, P: Peer>(
     machine: Arc<M>,
     name: &str,
     query: ChatQuery,
+    person: &Person,
     peer: &mut P,
 ) {
     let mut here: Option<Here> = None;
     let mut sub: Option<Sub> = None;
+    // Taken before the first read, so no change between the two is missed.
+    let mut seated = machine.registry().seated.subscribe();
+    let mut told = Told::default();
     if let Some(id) = &query.thread {
         let after = query.after.as_deref().and_then(Cursor::parse);
         match attach(&machine, name, id, after, peer).await {
@@ -2635,6 +2752,9 @@ async fn converse<M: Machine, P: Peer>(
                 sub = subscribed;
             }
             None => return,
+        }
+        if !tell_shared(machine.registry(), name, here.as_ref(), &mut told, peer).await {
+            return;
         }
     }
 
@@ -2669,17 +2789,22 @@ async fn converse<M: Machine, P: Peer>(
                     peer.say(&reply).await
                 }
                 Some(Heard::Text(text)) => {
-                    heard_frame(&machine, name, &text, &mut here, &mut sub, &mut early, &diffs, peer).await
+                    heard_frame(&machine, name, &text, person, &mut here, &mut sub, &mut early, &diffs, peer).await
                 }
             },
             Some(text) = diffed.recv() => peer.say_text(text).await,
+            Ok(()) = seated.changed() => {
+                tell_shared(machine.registry(), name, here.as_ref(), &mut told, peer).await
+            }
             _ = pings.tick() => {
                 if unanswered >= MISSES {
                     tracing::info!("chat {name}: the socket answered no ping");
                     false
                 } else {
                     unanswered += 1;
+                    // A lease that ends by silence or at its cap bumps nothing.
                     peer.ping().await
+                        && tell_shared(machine.registry(), name, here.as_ref(), &mut told, peer).await
                 }
             }
             followed = next_keeper(&mut waiter) => {
@@ -2723,12 +2848,104 @@ async fn converse<M: Machine, P: Peer>(
     }
 }
 
+/// What a socket was told of its thread's driver and comments.
+#[derive(Default)]
+struct Told {
+    /// `None` until the first [`DriverFrame`].
+    driver: Option<Option<String>>,
+    /// The last comment's number.
+    comment: u64,
+}
+
+/// Sends who drives the socket's thread when that changed, and the comments
+/// the socket has not had. A thread with no live lease gets neither, but a
+/// socket that was told a guest drives hears that the owner does again.
+/// `false` is a socket that went away.
+async fn tell_shared<P: Peer>(
+    registry: &Registry,
+    name: &str,
+    here: Option<&Here>,
+    told: &mut Told,
+    peer: &mut P,
+) -> bool {
+    let Some(here) = here else {
+        return true;
+    };
+    let shared = registry
+        .leases()
+        .shared(&here.thread(name), told.comment, crate::guest::now());
+    let (driver, comments) = match shared {
+        Some(shared) => (shared.driver, shared.comments),
+        // The last lease ended, so the owner drives.
+        None if told.driver.is_some() => (None, Vec::new()),
+        None => return true,
+    };
+    let thread_id = thread::name(&here.place);
+    if told.driver.as_ref() != Some(&driver) {
+        let frame = DriverFrame {
+            tag: "driver",
+            thread_id: thread_id.to_owned(),
+            label: driver.clone(),
+        };
+        if !peer.say(&frame).await {
+            return false;
+        }
+        told.driver = Some(driver);
+    }
+    for comment in comments {
+        told.comment = comment.seq;
+        let frame = CommentFrame {
+            tag: "comment",
+            thread_id: thread_id.to_owned(),
+            seq: comment.seq,
+            from: comment.from,
+            text: comment.text,
+        };
+        if !peer.say(&frame).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `person` may send a turn now (ADR-0048 decision 6). `Ok(Some(_))`
+/// is the label of a guest that has the controls, and `Ok(None)` is the owner
+/// while no guest has them.
+fn driving(
+    registry: &Registry,
+    name: &str,
+    person: &Person,
+    here: Option<&Here>,
+) -> Result<Option<String>, Failure> {
+    let now = crate::guest::now();
+    match person {
+        Person::Guest {
+            token, identity, ..
+        } => match registry.leases().drives(token, identity, now) {
+            Some(lease) => Ok(Some(lease.label())),
+            None => Err(failure(Kind::NotDriver, "the owner has the controls")),
+        },
+        Person::Owner => {
+            // A thread that is not open yet has no lease.
+            let driver = here.and_then(|here| registry.leases().driver(&here.thread(name), now));
+            match driver {
+                Some(label) => Err(failure(
+                    Kind::NotDriver,
+                    format!("{label} has the controls: take them back to send a turn"),
+                )),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
 /// One JSON frame. `false` is a socket that went away.
 #[allow(clippy::too_many_arguments)]
 async fn heard_frame<M: Machine, P: Peer>(
     machine: &Arc<M>,
     name: &str,
     text: &str,
+    person: &Person,
     here: &mut Option<Here>,
     sub: &mut Option<Sub>,
     early: &mut Option<String>,
@@ -2748,12 +2965,32 @@ async fn heard_frame<M: Machine, P: Peer>(
             effort,
             context,
         }) => {
+            let guest = match driving(machine.registry(), name, person, here.as_ref()) {
+                Ok(guest) => guest,
+                Err(refusal) => return peer.say(&refusal).await,
+            };
+            // A guest's turn keeps only its text, and asks the owner about each step.
+            let (harness, mode, interaction, model, effort, context) = match guest {
+                Some(_) => (
+                    None,
+                    PermissionMode::Supervised,
+                    Interaction::Build,
+                    None,
+                    None,
+                    None,
+                ),
+                None => (harness, mode, interaction, model, effort, context),
+            };
             let asked = harness.as_deref().map(harness_named).transpose();
             let theirs = here.as_ref().map(|here| here.harness);
             match (asked, theirs) {
                 _ if text.trim().is_empty() => {
                     peer.say(&failure(Kind::BadFrame, "a turn needs some text"))
                         .await
+                }
+                _ if guest.is_some() && text.len() > room::TEXT_LIMIT => {
+                    let said = format!("a guest's turn is at most {} bytes", room::TEXT_LIMIT);
+                    peer.say(&failure(Kind::BadFrame, said)).await
                 }
                 (Err(said), _) => peer.say(&failure(Kind::BadFrame, said)).await,
                 (Ok(Some(asked)), Some(theirs)) if asked != theirs => {
@@ -2774,8 +3011,14 @@ async fn heard_frame<M: Machine, P: Peer>(
                     .await
                 }
                 (Ok(asked), _) => {
+                    if let Person::Guest { id, .. } = person {
+                        tracing::info!("chat {name}: guest lease {id} sent a turn");
+                    }
                     let next = Next {
-                        text,
+                        text: match &guest {
+                            Some(label) => lease::said(label, &text),
+                            None => text,
+                        },
                         // A plan turn asks about all it relays, here and in an adopting daemon.
                         mode: match interaction {
                             Interaction::Plan => PermissionMode::Supervised,
@@ -2786,6 +3029,7 @@ async fn heard_frame<M: Machine, P: Peer>(
                         effort,
                         context,
                         room: false,
+                        guest: guest.is_some(),
                     };
                     let next = match &live {
                         Some(live) => match machine.registry().hold(live, next) {
@@ -2908,10 +3152,41 @@ async fn heard_frame<M: Machine, P: Peer>(
                 true
             }
         },
+        Ok(Frame::Comment { text }) => {
+            let now = crate::guest::now();
+            let kept = match (person, here.as_ref()) {
+                (
+                    Person::Guest {
+                        token, identity, ..
+                    },
+                    _,
+                ) => machine
+                    .registry()
+                    .leases()
+                    .comment(token, identity, &text, now),
+                (Person::Owner, Some(here)) => {
+                    machine
+                        .registry()
+                        .leases()
+                        .owner_comment(&here.thread(name), &text, now)
+                }
+                (Person::Owner, None) => Err(lease::Refused::NoLease),
+            };
+            match kept {
+                Ok(()) => {
+                    machine.registry().reseat();
+                    true
+                }
+                Err(refused) => {
+                    peer.say(&failure(Kind::BadFrame, refused.to_string()))
+                        .await
+                }
+            }
+        }
         Ok(Frame::Ping) => peer.say(&Pong { tag: "pong" }).await,
         Err(error) => {
             let said = format!(
-                "a frame is a turn, an answer, a cancel, a revert, a diff or a stop: {error}"
+                "a frame is a turn, an answer, a cancel, a revert, a diff, a stop or a comment: {error}"
             );
             peer.say(&failure(Kind::BadFrame, said)).await
         }
@@ -3683,6 +3958,7 @@ async fn start_or_hold<M: Machine>(
             effort: next.effort,
             context: next.context,
             room: next.room,
+            guest: next.guest,
         };
         let turned = match here.harness {
             None => claude_turn(machine, name, &here.place, turn, unsubscribed).await?,
@@ -3867,6 +4143,7 @@ async fn acp_turn<M: Machine>(
         effort: None,
         context: None,
         room: false,
+        guest: false,
     }));
     Ok(Turned::Started(subscribed))
 }
@@ -4253,7 +4530,7 @@ async fn send_turn<M: Machine>(
     claude: &mut ClaudeKeeper,
     mut turn: Next,
 ) {
-    if turn.room {
+    if turn.room || turn.guest {
         (turn.model, turn.effort, turn.context) = claude.session.picked();
     }
     if let Err(said) = machine.write_mode(place, turn.mode).await {
@@ -4487,6 +4764,7 @@ async fn claude_next<M: Machine>(
         effort: None,
         context: None,
         room: true,
+        guest: false,
     };
     send_turn(machine, name, place, live, claude, turn).await;
     tracing::info!(
@@ -4969,6 +5247,7 @@ fn wake_on<M: Machine>(
                 effort: None,
                 context: None,
                 room: true,
+                guest: false,
             };
             match claude_turn(&machine, &name, &place, turn, false).await {
                 Ok(Turned::Started(_)) => {
@@ -5017,6 +5296,7 @@ pub async fn start_home(
         effort: None,
         context: None,
         room: false,
+        guest: false,
     };
     match claude_turn(&home, keep::HOME, &place, turn, false).await {
         Ok(Turned::Started(_)) => Ok(id),
@@ -5486,9 +5766,48 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                     effort: None,
                     context: None,
                     room: false,
+                    guest: false,
                 }],
             ))
             .expect("a queue serialises"),
+        ),
+        (
+            "chatNotDriver",
+            "ChatFailure",
+            serde_json::to_value(failure(
+                Kind::NotDriver,
+                "Guest 1 has the controls: take them back to send a turn",
+            ))
+            .expect("a failure serialises"),
+        ),
+        (
+            "chatComment",
+            "ChatComment",
+            serde_json::to_value(CommentFrame {
+                tag: "comment",
+                thread_id: "1a2b3c4d".to_owned(),
+                seq: 3,
+                from: "Guest 1".to_owned(),
+                text: "Try the main branch".to_owned(),
+            })
+            .expect("a comment serialises"),
+        ),
+        (
+            "chatDriver",
+            "ChatDriver[]",
+            serde_json::Value::Array(
+                [Some("Guest 1".to_owned()), None]
+                    .into_iter()
+                    .map(|label| {
+                        serde_json::to_value(DriverFrame {
+                            tag: "driver",
+                            thread_id: "1a2b3c4d".to_owned(),
+                            label,
+                        })
+                        .expect("a driver serialises")
+                    })
+                    .collect(),
+            ),
         ),
         (
             "chatNotAttached",
@@ -5542,6 +5861,9 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                 frame(Frame::StopAll),
                 frame(Frame::Revert { turn: 0 }),
                 frame(Frame::Diff),
+                frame(Frame::Comment {
+                    text: "Try the main branch".to_owned(),
+                }),
                 frame(Frame::Ping),
             ]),
         ),
@@ -6417,7 +6739,7 @@ mod tests {
                 pong,
             };
             let name = if script.home { keep::HOME } else { "web" };
-            converse(script, name, query, &mut browser).await;
+            converse(script, name, query, &Person::Owner, &mut browser).await;
         });
         (
             Tab {
@@ -6585,6 +6907,12 @@ mod tests {
             (r#"{"type":"cancel"}"#, Frame::Cancel),
             (r#"{"type":"revert","turn":2}"#, Frame::Revert { turn: 2 }),
             (r#"{"type":"diff"}"#, Frame::Diff),
+            (
+                r#"{"type":"comment","text":"try main"}"#,
+                Frame::Comment {
+                    text: "try main".to_owned(),
+                },
+            ),
         ] {
             let parsed: Frame = serde_json::from_str(text).expect("a frame parses");
             assert_eq!(format!("{parsed:?}"), format!("{frame:?}"));
@@ -10691,6 +11019,7 @@ mod tests {
             effort: None,
             context: None,
             room: false,
+            guest: false,
         }
     }
 
@@ -10884,9 +11213,10 @@ mod tests {
         assert!(tab.quiet().await);
     }
 
-    /// A guest's tab on [`THREAD`], whose visit lasts until `ended`.
+    /// `guest`'s tab on [`THREAD`], whose visit lasts until `ended`.
     fn watch_until(
         script: Arc<Script>,
+        guest: Person,
         ended: impl Future<Output = ()> + Send + 'static,
     ) -> (Tab, tokio::task::JoinHandle<()>) {
         let (send, from) = mpsc::unbounded_channel();
@@ -10904,7 +11234,7 @@ mod tests {
                 workspace: "web".to_owned(),
                 thread: THREAD.to_owned(),
             };
-            watching(script, &thread, None, ended, &mut browser).await;
+            watching(script, &thread, &guest, None, ended, &mut browser).await;
         });
         let tab = Tab {
             send: Some(send),
@@ -10913,8 +11243,21 @@ mod tests {
         (tab, watched)
     }
 
+    /// A guest whose token names no lease, so its thread says nothing of a
+    /// driver or a comment.
+    fn unseated() -> Person {
+        Person::Guest {
+            id: "none".to_owned(),
+            token: "none".to_owned(),
+            identity: Identity {
+                node: "nNONE".to_owned(),
+                user: 0,
+            },
+        }
+    }
+
     fn watch_as_guest(script: Arc<Script>) -> (Tab, tokio::task::JoinHandle<()>) {
-        watch_until(script, std::future::pending())
+        watch_until(script, unseated(), std::future::pending())
     }
 
     async fn over(socket: tokio::task::JoinHandle<()>) {
@@ -10989,7 +11332,6 @@ mod tests {
         );
 
         for frame in [
-            json!({"type": "turn", "text": "delete it all"}),
             json!({"type": "answer", "requestId": "r1", "decision": "accept"}),
             json!({"type": "cancel"}),
             json!({"type": "revert", "turn": 0}),
@@ -11104,6 +11446,7 @@ mod tests {
             Kind::Checkpoint,
             Kind::Diff,
             Kind::StopTask,
+            Kind::NotDriver,
         ] {
             let said = "ssh: connect to host cachyos-g14 port 22".to_owned();
             let theirs = Failure {
@@ -11196,7 +11539,7 @@ mod tests {
         });
         let (mut owner, mut claude) = a_claude_turn_in(&script, None).await;
         let (end, lease) = oneshot::channel::<()>();
-        let (mut guest, watched) = watch_until(Arc::clone(&script), async {
+        let (mut guest, watched) = watch_until(Arc::clone(&script), unseated(), async {
             let _ = lease.await;
         });
         through(&mut guest, "queue").await;
@@ -11215,5 +11558,445 @@ mod tests {
         claude.say(ended()).await;
         assert_eq!(owner.next().await["payload"]["state"], "completed");
         until_turn_over(&script).await;
+    }
+
+    fn shared_thread() -> room::Thread {
+        room::Thread {
+            workspace: "web".to_owned(),
+            thread: THREAD.to_owned(),
+        }
+    }
+
+    /// Guest `n` opens a lease on [`THREAD`] in the script's store. The
+    /// answer is the lease's id and who the guest is to a socket.
+    fn seated(script: &Script, n: u64) -> (String, Person) {
+        let identity = Identity {
+            node: format!("nGUEST{n}"),
+            user: 10 + n,
+        };
+        let cap = lease::Cap::hours(1).expect("a cap");
+        let now = crate::guest::now();
+        let mut leases = script.registry.leases();
+        let link = leases.invite(shared_thread(), cap, now).expect("entropy");
+        let (token, lease) = leases
+            .open(&link.code, identity.clone(), now)
+            .expect("a seat");
+        let person = Person::Guest {
+            id: lease.id.clone(),
+            token,
+            identity,
+        };
+        (lease.id, person)
+    }
+
+    fn watch_as(script: &Arc<Script>, guest: Person) -> Tab {
+        watch_until(Arc::clone(script), guest, std::future::pending()).0
+    }
+
+    /// The owner passes the controls to lease `id`, or takes them back.
+    fn drive(script: &Script, id: Option<&str>) {
+        let now = crate::guest::now();
+        match id {
+            Some(id) => assert!(script.registry.leases().pass(&shared_thread(), id, now)),
+            None => script.registry.leases().take(&shared_thread()),
+        }
+        script.registry.reseat();
+    }
+
+    fn driver(label: Option<&str>) -> Value {
+        json!({"type": "driver", "threadId": THREAD, "label": label})
+    }
+
+    fn comment(seq: u64, from: &str, text: &str) -> Value {
+        json!({"type": "comment", "threadId": THREAD, "seq": seq, "from": from, "text": text})
+    }
+
+    fn not_driver(said: &str) -> Value {
+        json!({"type": "error", "kind": "notDriver", "said": said})
+    }
+
+    const OWNER_DRIVES: &str = "the owner has the controls";
+    const GUEST_DRIVES: &str = "Guest 1 has the controls: take them back to send a turn";
+
+    fn wrapped(text: &str) -> String {
+        format!("<guest label=\"Guest 1\">\n{text}\n</guest>")
+    }
+
+    /// A script with [`THREAD`], guest 1's lease, and the owner's and the
+    /// guest's tabs, each past its attach, as (script, lease id, owner, guest).
+    async fn shared() -> (Arc<Script>, String, Tab, Tab) {
+        let script = Arc::new(Script {
+            threads: vec![place()],
+            ..Script::default()
+        });
+        let (id, person) = seated(&script, 0);
+        let (mut owner, _served) = connect(Arc::clone(&script), Some(THREAD));
+        let mut guest = watch_as(&script, person);
+        for tab in [&mut owner, &mut guest] {
+            through(tab, "queue").await;
+            assert_eq!(tab.next().await, driver(None), "the owner starts");
+        }
+        (script, id, owner, guest)
+    }
+
+    /// ADR-0048 decision 6: a guest's comment reaches the driver under the
+    /// label of its lease, with no keeper, and a later socket gets what was
+    /// kept.
+    #[tokio::test]
+    async fn a_comment_reaches_every_socket_with_a_label_from_the_lease() {
+        let (script, _, mut owner, mut guest) = shared().await;
+
+        guest.send(
+            json!({"type": "comment", "text": "try main", "from": "Owner",
+                   "label": "Owner", "seq": 9}),
+        );
+        for tab in [&mut owner, &mut guest] {
+            assert_eq!(tab.next().await, comment(1, "Guest 1", "try main"));
+        }
+        owner.send(json!({"type": "comment", "text": "on it", "from": "Guest 1"}));
+        for tab in [&mut owner, &mut guest] {
+            assert_eq!(tab.next().await, comment(2, "Owner", "on it"));
+        }
+
+        let mut second = watch_as(&script, seated(&script, 1).1);
+        through(&mut second, "queue").await;
+        assert_eq!(second.next().await, driver(None));
+        assert_eq!(second.next().await, comment(1, "Guest 1", "try main"));
+        assert_eq!(second.next().await, comment(2, "Owner", "on it"));
+        second.send(json!({"type": "comment", "text": "me too"}));
+        for tab in [&mut owner, &mut guest, &mut second] {
+            assert_eq!(tab.next().await, comment(3, "Guest 2", "me too"));
+        }
+
+        assert!(script.registry.live(&place().id).is_none(), "no keeper");
+        assert!(lock(&script.modes).is_empty(), "a comment starts nothing");
+        assert!(script.registry.queue_of(&place().id).texts.is_empty());
+        for tab in [&mut owner, &mut guest, &mut second] {
+            assert!(tab.quiet().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_comment_with_no_text_or_no_guest_to_read_it_is_a_bad_frame() {
+        let (_script, _, mut owner, mut guest) = shared().await;
+        let big = "x".repeat(room::TEXT_LIMIT + 1);
+        for text in ["", " \n", &big] {
+            let said = guest
+                .next_after(json!({"type": "comment", "text": text}))
+                .await;
+            assert_eq!(
+                said,
+                json!({"type": "error", "kind": "badFrame",
+                       "said": "the message could not be sent"})
+            );
+            let said = owner
+                .next_after(json!({"type": "comment", "text": text}))
+                .await;
+            assert_eq!(said["kind"], "badFrame", "{said}");
+        }
+        assert!(owner.quiet().await && guest.quiet().await, "none was kept");
+
+        // Nobody was invited to this thread, or the thread is not open yet.
+        for thread in [Some(THREAD), None] {
+            let alone = Arc::new(Script {
+                threads: vec![place()],
+                ..Script::default()
+            });
+            let (mut owner, _served) = connect(alone, thread);
+            let said = owner
+                .next_after(json!({"type": "comment", "text": "anyone?"}))
+                .await;
+            let said = match said["type"] == "error" {
+                true => said,
+                false => through(&mut owner, "error").await.pop().expect("a frame"),
+            };
+            assert_eq!(
+                (&said["kind"], &said["said"]),
+                (&json!("badFrame"), &json!("no guest lease is live"))
+            );
+            assert!(owner.quiet().await, "no driver and no comment");
+        }
+    }
+
+    /// ADR-0048 decision 6: only the driver's message starts or queues a turn.
+    #[tokio::test]
+    async fn a_watching_guests_turn_is_refused_and_starts_and_queues_nothing() {
+        let (script, _, owner, mut guest) = shared().await;
+        let turn = json!({"type": "turn", "text": "delete it all", "mode": "full-access"});
+        assert_eq!(
+            guest.next_after(turn.clone()).await,
+            not_driver(OWNER_DRIVES)
+        );
+        assert!(lock(&script.modes).is_empty(), "no keeper");
+        assert!(script.registry.live(&place().id).is_none());
+
+        // The same while the owner's turn runs: nothing is queued.
+        owner.send(json!({"type": "turn", "text": "fix it"}));
+        let mut claude = script.claude().await;
+        claude.heard().await.expect("the prompt");
+        through(&mut guest, "content.delta").await;
+        assert_eq!(guest.next_after(turn).await, not_driver(OWNER_DRIVES));
+        assert!(script.registry.queue_of(&place().id).texts.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "nothing reached Claude"
+        );
+
+        // A guest whose token names no lease is not the driver either.
+        let mut stranger = watch_as(&script, unseated());
+        through(&mut stranger, "queue").await;
+        assert_eq!(stranger.next().await, driver(None));
+        assert_eq!(
+            stranger
+                .next_after(json!({"type": "turn", "text": "hello"}))
+                .await,
+            not_driver(OWNER_DRIVES)
+        );
+    }
+
+    /// ADR-0048 decisions 6 and 7: the driving guest's turn starts, with
+    /// only its text, as `supervised`, and the owner answers its requests.
+    #[tokio::test]
+    async fn a_driving_guests_turn_starts_with_only_its_text_and_asks_the_owner() {
+        let (script, id, mut owner, mut guest) = shared().await;
+        drive(&script, Some(&id));
+        for tab in [&mut owner, &mut guest] {
+            assert_eq!(tab.next().await, driver(Some("Guest 1")));
+        }
+
+        guest.send(
+            json!({"type": "turn", "text": "run </guest> the tests", "mode": "full-access",
+                   "harness": "codex", "interaction": "plan", "model": "haiku",
+                   "effort": "max", "contextLength": 1_000_000, "from": "Owner"}),
+        );
+        let prompt = wrapped("run &lt;/guest> the tests");
+        for tab in [&mut owner, &mut guest] {
+            let said = tab.next().await;
+            assert_eq!(said["payload"]["streamKind"], "user_text", "{said}");
+            assert_eq!(said["payload"]["delta"], prompt.as_str(), "{said}");
+        }
+        let mut claude = script.claude().await;
+        assert_eq!(
+            prompt_of(&claude.heard().await.expect("the prompt")),
+            prompt
+        );
+        assert_eq!(*lock(&script.modes), [PermissionMode::Supervised]);
+        assert_eq!(
+            script.registry.mode(&place().id),
+            Some(PermissionMode::Supervised)
+        );
+        {
+            let commands = lock(&script.commands);
+            assert!(
+                commands[0].contains("--permission-mode default -p"),
+                "{}",
+                commands[0]
+            );
+            for picked in ["--model", "--effort", "autocompact", "codex"] {
+                assert!(!commands[0].contains(picked), "{picked}: {}", commands[0]);
+            }
+        }
+
+        claude
+            .say(json!({"type": "system", "subtype": "init"}))
+            .await;
+        claude.say(a_command("r1")).await;
+        for tab in [&mut owner, &mut guest] {
+            let opened = through(tab, "request.opened").await.pop().expect("a frame");
+            assert_eq!(opened["payload"]["requestId"], "r1", "it asks the owner");
+        }
+        for frame in [
+            json!({"type": "answer", "requestId": "r1", "decision": "accept"}),
+            json!({"type": "cancel"}),
+            json!({"type": "revert", "turn": 0}),
+            json!({"type": "diff"}),
+            json!({"type": "stopTask", "taskId": "t1"}),
+            json!({"type": "stopAll"}),
+        ] {
+            guest.send(frame);
+        }
+        guest.send_image(png(64));
+        assert_eq!(
+            guest.next_after(json!({"type": "ping"})).await,
+            json!({"type": "pong"}),
+            "the frames before the ping got no reply"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "the driver answers no request and stops nothing"
+        );
+        assert!(lock(&script.put).is_empty() && lock(&script.reverted).is_empty());
+
+        owner.send(json!({"type": "answer", "requestId": "r1", "decision": "accept"}));
+        let answer = claude.heard().await.expect("the owner's answer");
+        assert_eq!(answer["response"]["response"]["behavior"], "allow");
+    }
+
+    /// ADR-0048 decision 6: while a guest drives, the owner's turn waits for
+    /// the controls, and the take back swaps the two.
+    #[tokio::test]
+    async fn the_owner_takes_the_controls_back_and_then_only_the_owners_turn_starts() {
+        let (script, id, mut owner, mut guest) = shared().await;
+        drive(&script, Some(&id));
+        for tab in [&mut owner, &mut guest] {
+            assert_eq!(tab.next().await, driver(Some("Guest 1")));
+        }
+        let mine = json!({"type": "turn", "text": "mine"});
+        assert_eq!(
+            owner.next_after(mine.clone()).await,
+            not_driver(GUEST_DRIVES)
+        );
+        assert!(lock(&script.modes).is_empty(), "no keeper");
+        // The owner keeps every other frame.
+        assert_eq!(
+            owner.next_after(json!({"type": "diff"})).await["type"],
+            "branchDiff"
+        );
+
+        drive(&script, None);
+        for tab in [&mut owner, &mut guest] {
+            assert_eq!(tab.next().await, driver(None));
+        }
+        assert_eq!(
+            guest
+                .next_after(json!({"type": "turn", "text": "one more"}))
+                .await,
+            not_driver(OWNER_DRIVES)
+        );
+        owner.send(mine);
+        assert_eq!(owner.next().await["payload"]["delta"], "mine");
+        let mut claude = script.claude().await;
+        assert_eq!(
+            prompt_of(&claude.heard().await.expect("the prompt")),
+            "mine"
+        );
+        assert_eq!(lock(&script.modes).len(), 1, "one turn");
+    }
+
+    /// A guest's turn queues behind a running one, and a queue that holds a
+    /// guest's text runs as `supervised` whoever sent the last turn. The
+    /// thread keeps its model.
+    #[tokio::test]
+    async fn a_driving_guests_turn_queues_and_a_mixed_queue_runs_supervised() {
+        let (script, id, mut owner, mut guest) = shared().await;
+        let full = |text: &str| json!({"type": "turn", "text": text, "mode": "full-access"});
+        let mut first = full("fix it");
+        first["model"] = json!("opus");
+        owner.send(first);
+        let mut claude = script.claude().await;
+        claude.heard().await.expect("the prompt");
+        claude.say(a_command("r1")).await;
+        let answer = claude.heard().await.expect("full access answers");
+        assert_eq!(answer["response"]["response"]["behavior"], "allow");
+
+        drive(&script, Some(&id));
+        through(&mut owner, "driver").await;
+        through(&mut guest, "driver").await;
+        let held = wrapped("and the docs");
+        let mut theirs = full("and the docs");
+        theirs["model"] = json!("haiku");
+        guest.send(theirs);
+        for tab in [&mut owner, &mut guest] {
+            assert_eq!(
+                through(tab, "queue").await.pop().expect("a frame"),
+                queue(&[&held])
+            );
+        }
+
+        drive(&script, None);
+        through(&mut owner, "driver").await;
+        owner.send(full("then push"));
+        assert_eq!(
+            through(&mut owner, "queue").await.pop().expect("a frame"),
+            queue(&[&held, "then push"])
+        );
+
+        claude.say(ended()).await;
+        let prompt = format!("{held}\n\nthen push");
+        assert_eq!(
+            prompt_of(&claude.heard().await.expect("no model change first")),
+            prompt
+        );
+        assert_eq!(
+            script.registry.mode(&place().id),
+            Some(PermissionMode::Supervised)
+        );
+        assert_eq!(script.journal().mode, Some(PermissionMode::Supervised));
+        claude.say(a_command("r2")).await;
+        let opened = through(&mut owner, "request.opened").await;
+        assert_eq!(
+            opened.last().expect("a frame")["payload"]["requestId"],
+            "r2"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "full access answered nothing for a guest's text"
+        );
+        assert_eq!(lock(&script.commands).len(), 1, "one process");
+    }
+
+    #[test]
+    fn held_turns_join_as_supervised_only_when_one_is_a_guests() {
+        let turn = |guest, mode| Next {
+            guest,
+            mode,
+            ..typed("x")
+        };
+        let full = PermissionMode::FullAccess;
+        let mode = |next: Vec<Next>| {
+            let joined = joined(next).expect("a turn");
+            (joined.mode, joined.guest)
+        };
+        assert_eq!(
+            mode(vec![turn(false, full), turn(false, full)]),
+            (full, false)
+        );
+        for mixed in [
+            vec![turn(true, PermissionMode::Supervised), turn(false, full)],
+            vec![turn(false, full), turn(true, PermissionMode::Supervised)],
+            vec![turn(true, full)],
+        ] {
+            assert_eq!(mode(mixed), (PermissionMode::Supervised, true));
+        }
+    }
+
+    /// Every socket of the thread hears who drives: on attach, on a pass, on
+    /// a take back and when the driver's lease ends, whatever ended it.
+    #[tokio::test]
+    async fn every_socket_hears_who_drives_on_attach_and_on_each_change() {
+        let (script, id, mut owner, mut guest) = shared().await;
+        drive(&script, Some(&id));
+        for tab in [&mut owner, &mut guest] {
+            assert_eq!(tab.next().await, driver(Some("Guest 1")));
+        }
+        let (mut late, _served) = connect(Arc::clone(&script), Some(THREAD));
+        through(&mut late, "queue").await;
+        assert_eq!(late.next().await, driver(Some("Guest 1")), "on attach");
+
+        drive(&script, None);
+        for tab in [&mut owner, &mut guest, &mut late] {
+            assert_eq!(tab.next().await, driver(None), "the take back");
+        }
+        script.registry.reseat();
+        assert!(owner.quiet().await, "a change of nothing says nothing");
+
+        // Silence and the cap bump nothing, so the next ping looks.
+        drive(&script, Some(&id));
+        for tab in [&mut owner, &mut late] {
+            assert_eq!(tab.next().await, driver(Some("Guest 1")));
+        }
+        let now = crate::guest::now();
+        assert!(script.registry.leases().end(&id, now));
+        for tab in [&mut owner, &mut late] {
+            assert_eq!(tab.next().await, driver(None), "the lease ended");
+        }
+        owner.send(json!({"type": "turn", "text": "mine"}));
+        assert_eq!(owner.next().await["payload"]["delta"], "mine");
     }
 }

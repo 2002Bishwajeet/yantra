@@ -332,13 +332,15 @@ async fn serve<I: Inventory + Clone + Send + Sync + 'static>(inventory: &I) -> R
             .ok()
             .as_deref(),
     );
+    let guests = guest::Leases::default();
     let chats = chats(
         yantra_core::join::daemon_address(&ips).ok(),
         &store,
         base,
         authoriser.passkeys().clone(),
         push.clone(),
-    );
+    )
+    .seating(guests.clone());
     let fleet = heartbeat::Fleet {
         facts: std::sync::Arc::new(heartbeat::Facts {
             started: std::time::Instant::now(),
@@ -355,6 +357,7 @@ async fn serve<I: Inventory + Clone + Send + Sync + 'static>(inventory: &I) -> R
         store: Some(store),
         rooms: rooms(chats.clone(), inventory.clone(), push.clone()),
         chats,
+        guests,
         env,
         push: Some(push),
         ..heartbeat::Fleet::default()
@@ -1346,6 +1349,7 @@ mod tests {
 
     const INVITE: &str = "/api/workspaces/web/threads/a/invite";
     const GUESTS: &str = "/api/workspaces/web/threads/a/guests";
+    const DRIVER: &str = "/api/workspaces/web/threads/a/driver";
     const JOIN: &str = "/api/guest/join";
     const BEAT: &str = "/api/guest/heartbeat";
     const VISIT: &str = "/api/guest/visit";
@@ -1617,10 +1621,15 @@ mod tests {
                 ("GET", "/api/rooms"),
                 ("POST", INVITE),
                 ("GET", GUESTS),
+                ("PUT", DRIVER),
                 ("DELETE", end.as_str()),
                 ("POST", "/api/guest"),
             ] {
-                let asked = (path == INVITE).then(|| serde_json::json!({ "hours": 1 }));
+                let asked = match path {
+                    INVITE => Some(serde_json::json!({ "hours": 1 })),
+                    DRIVER => Some(serde_json::json!({ "guest": id })),
+                    _ => None,
+                };
                 let cookie = [("cookie", guest.as_str())];
                 let (status, body) = send_from(&app, from, method, path, &cookie, asked).await;
                 assert_eq!(
@@ -1651,7 +1660,10 @@ mod tests {
         let (seen, body) = guests(&app, &owner, GUESTS).await;
         assert_eq!(
             seen,
-            [serde_json::json!({ "id": id, "opened": false, "since": 60, "left": 1740 })],
+            [
+                serde_json::json!({ "id": id, "opened": false, "label": null, "driving": false,
+                                 "since": 60, "left": 1740 })
+            ],
             "a link nobody opened"
         );
         assert!(!body.contains(&code), "{body}");
@@ -1662,7 +1674,10 @@ mod tests {
         let (seen, body) = guests(&app, &owner, GUESTS).await;
         assert_eq!(
             seen,
-            [serde_json::json!({ "id": id, "opened": true, "since": 120, "left": 4 * 3600 - 120 })],
+            [
+                serde_json::json!({ "id": id, "opened": true, "label": "Guest 1", "driving": false,
+                                 "since": 120, "left": 4 * 3600 - 120 })
+            ],
             "a visit, counted from the join"
         );
         assert!(!body.contains(&code) && !body.contains(token), "{body}");
@@ -1714,6 +1729,105 @@ mod tests {
         );
     }
 
+    /// The `Cookie` header of a read-only session that `owner` makes.
+    async fn read_only(app: &Router, owner: &str) -> String {
+        let walk = "/api/sessions/read/walk";
+        let (_, body) = send(app, "POST", walk, &[("cookie", owner)]).await;
+        let made: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        let token = made["token"].as_str().expect("a token");
+        format!("{}={token}", passkey::COOKIE)
+    }
+
+    /// `PUT` the driver of thread `a` with `cookie`: lease `guest`, or the
+    /// take back.
+    async fn drive(
+        app: &Router,
+        cookie: &str,
+        path: &str,
+        guest: Option<&str>,
+    ) -> (axum::http::StatusCode, String) {
+        let asked = Some(serde_json::json!({ "guest": guest }));
+        send_from(app, PHONE, "PUT", path, &[("cookie", cookie)], asked).await
+    }
+
+    /// Who the list says drives thread `a`, by lease id.
+    async fn driving(app: &Router, owner: &str) -> Vec<String> {
+        let (seen, _) = guests(app, owner, GUESTS).await;
+        let driving = seen.iter().filter(|guest| guest["driving"] == true);
+        driving
+            .filter_map(|guest| guest["id"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// ADR-0048 decision 6: the owner passes the controls to a visit and
+    /// takes them back.
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_passes_the_controls_to_a_visit_and_takes_them_back() {
+        let (app, owner, id, _) = visited().await;
+        let (link, _) = invited(&app, &owner, 1).await;
+        assert!(driving(&app, &owner).await.is_empty(), "the owner starts");
+
+        let (status, body) = drive(&app, &owner, DRIVER, Some(&id)).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(driving(&app, &owner).await, [id.as_str()]);
+
+        let other = "/api/workspaces/web/threads/b/driver";
+        for (path, guest, why) in [
+            (DRIVER, link.as_str(), "a link nobody opened"),
+            (DRIVER, "0123456789abcdef0123456789abcdef", "no such id"),
+            (other, id.as_str(), "a visit to another thread"),
+        ] {
+            let (status, body) = drive(&app, &owner, path, Some(guest)).await;
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{why}: {body}");
+        }
+        assert_eq!(driving(&app, &owner).await, [id.as_str()], "it stays");
+
+        let (status, body) = drive(&app, &owner, DRIVER, None).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        assert!(driving(&app, &owner).await.is_empty(), "the take back");
+        let (status, body) = drive(&app, &owner, DRIVER, None).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "again: {body}");
+
+        // *End* returns the controls too.
+        drive(&app, &owner, DRIVER, Some(&id)).await;
+        let end = format!("/api/guests/{id}");
+        let (status, body) = send(&app, "DELETE", &end, &[("cookie", &owner)]).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        assert!(driving(&app, &owner).await.is_empty());
+    }
+
+    /// Only the owner's full session moves the controls.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_owner_passes_the_controls() {
+        let (app, owner, id, guest) = visited().await;
+        let reader = read_only(&app, &owner).await;
+        let asked = || Some(serde_json::json!({ "guest": id }));
+
+        let (status, body) = send_from(&app, PHONE, "PUT", DRIVER, &[], asked()).await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED, "{body}");
+        for from in [THEIRS, PHONE] {
+            let cookie = [("cookie", guest.as_str())];
+            let (status, body) = send_from(&app, from, "PUT", DRIVER, &cookie, asked()).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::UNAUTHORIZED,
+                "a guest's cookie from {from}: {body}"
+            );
+        }
+        let reader = [("cookie", reader.as_str())];
+        let (status, body) = send_from(&app, PHONE, "PUT", DRIVER, &reader, asked()).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(body.starts_with("this session is read-only"), "{body}");
+        let evil = [
+            ("cookie", owner.as_str()),
+            ("origin", "https://evil.example"),
+        ];
+        let (status, body) = send_from(&app, PHONE, "PUT", DRIVER, &evil, asked()).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+
+        assert!(driving(&app, &owner).await.is_empty(), "nobody moved them");
+    }
+
     /// The list is the owner's: a read-only session reads it, and nobody else.
     #[tokio::test(start_paused = true)]
     async fn only_the_owner_reads_the_guests_of_a_thread() {
@@ -1721,11 +1835,7 @@ mod tests {
         let minted = passkeys.mint_agent("web");
         let bearer = format!("Bearer {}", minted.token);
         let app = hosted(&passkeys).await;
-        let walk = "/api/sessions/read/walk";
-        let (_, body) = send(&app, "POST", walk, &[("cookie", &owner)]).await;
-        let made: serde_json::Value = serde_json::from_str(&body).expect("JSON");
-        let token = made["token"].as_str().expect("a token");
-        let reader = format!("{}={token}", passkey::COOKIE);
+        let reader = read_only(&app, &owner).await;
         invited(&app, &owner, 1).await;
 
         let (status, body) = send_from(&app, PHONE, "GET", GUESTS, &[], None).await;
@@ -1915,7 +2025,7 @@ mod tests {
 
         let (status, body) = visit(&app, THEIRS, &guest).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-        assert_eq!(body, format!(r#"{{"title":"{TITLE}"}}"#));
+        assert_eq!(body, format!(r#"{{"title":"{TITLE}","label":"Guest 1"}}"#));
 
         for (from, cookie, why) in [
             (THEIRS, "", "no cookie"),

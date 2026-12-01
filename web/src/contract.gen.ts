@@ -12,6 +12,8 @@ import type {
   Carried,
   ChatAttached,
   ChatBranchDiff,
+  ChatComment,
+  ChatDriver,
   ChatFailure,
   ChatFrame,
   ChatNotAttached,
@@ -25,6 +27,7 @@ import type {
   Device,
   Event,
   Guest,
+  GuestDrive,
   GuestInvite,
   GuestInvited,
   GuestJoin,
@@ -748,13 +751,17 @@ export const guestInvited = {
 
 export const guests = [
   {
+    "driving": false,
     "id": "0123456789abcdef0123456789abcdef",
+    "label": "Guest 1",
     "left": 13680,
     "opened": true,
     "since": 720
   },
   {
+    "driving": false,
     "id": "89abcdef0123456789abcdef01234567",
+    "label": null,
     "left": 1740,
     "opened": false,
     "since": 60
@@ -766,8 +773,18 @@ export const guestJoin = {
 } satisfies GuestJoin
 
 export const guestVisit = {
+  "label": "Guest 1",
   "title": "Fix the flaky test"
 } satisfies GuestVisit
+
+export const guestDrive = [
+  {
+    "guest": "0123456789abcdef0123456789abcdef"
+  },
+  {
+    "guest": null
+  }
+] satisfies GuestDrive[]
 
 export const here = {
   "machine": "iphone"
@@ -1523,6 +1540,33 @@ export const chatQueue = {
   "type": "queue"
 } satisfies ChatQueue
 
+export const chatNotDriver = {
+  "kind": "notDriver",
+  "said": "Guest 1 has the controls: take them back to send a turn",
+  "type": "error"
+} satisfies ChatFailure
+
+export const chatComment = {
+  "from": "Guest 1",
+  "seq": 3,
+  "text": "Try the main branch",
+  "threadId": "1a2b3c4d",
+  "type": "comment"
+} satisfies ChatComment
+
+export const chatDriver = [
+  {
+    "label": "Guest 1",
+    "threadId": "1a2b3c4d",
+    "type": "driver"
+  },
+  {
+    "label": null,
+    "threadId": "1a2b3c4d",
+    "type": "driver"
+  }
+] satisfies ChatDriver[]
+
 export const chatNotAttached = {
   "kind": "notAnImage",
   "said": "that is not a PNG, JPEG, GIF or WebP image",
@@ -1572,6 +1616,10 @@ export const chatFrames = [
   },
   {
     "type": "diff"
+  },
+  {
+    "text": "Try the main branch",
+    "type": "comment"
   },
   {
     "type": "ping"

@@ -231,6 +231,9 @@ export type ChatFrame =
   | { type: 'revert'; turn: number }
   /** Asks for the thread's whole-branch diff; answered while a turn runs. */
   | { type: 'diff' }
+  /** A note to everybody on the thread (ADR-0048 decision 6). It starts
+   *  nothing and names no sender: the daemon writes the label. */
+  | { type: 'comment'; text: string }
   /** A browser cannot send a protocol ping, so it sends this; the daemon answers `pong`. */
   | { type: 'ping' }
 
@@ -242,7 +245,15 @@ export type ChatPong = { type: 'pong' }
 export type ChatFailure =
   | {
       type: 'error'
-      kind: 'unknownThread' | 'busy' | 'badFrame' | 'unreachable' | 'checkpoint' | 'diff' | 'stopTask'
+      kind:
+        | 'unknownThread'
+        | 'busy'
+        | 'badFrame'
+        | 'unreachable'
+        | 'checkpoint'
+        | 'diff'
+        | 'stopTask'
+        | 'notDriver'
       said: string
     }
   | {
@@ -265,6 +276,15 @@ export type ChatNotAttached = { type: 'notAttached'; kind: 'notAnImage' | 'unrea
 /** The turns a person sent while one runs (Y-561), as they are now. The daemon
  *  sends them as one prompt when the turn ends, and `cancel` empties the list. */
 export type ChatQueue = { type: 'queue'; threadId: string; texts: string[] }
+
+/** One comment on a thread that has a guest (ADR-0048 decision 6). `from` is
+ *  the label the daemon wrote: `Owner`, or `Guest 1` to `Guest 5`. `seq`
+ *  counts up, so a socket that reopens gets a comment twice and draws it once. */
+export type ChatComment = { type: 'comment'; threadId: string; seq: number; from: string; text: string }
+
+/** Who has the controls of a thread that has a guest: a guest's label, or
+ *  `null` for the owner. Only the driver's `turn` starts or queues. */
+export type ChatDriver = { type: 'driver'; threadId: string; label: string | null }
 
 /** One file of a branch diff. No counts is a binary file; `from` is a rename's
  *  old path. */
