@@ -35,7 +35,8 @@ short list that answers with neither, and a new route belongs on it only if a ca
 cannot name must reach it. The four ceremony routes are not on it: `write::owner_node` runs
 ADR-0016's predicate on them with no cookie, so only the owner's own node starts a sign-in (Y-789).
 Wrong codes count for each caller node, and a node holds at most 16 open ceremonies. `passkey.rs`
-keeps the passkeys and token hashes in `passkeys.toml`, `0600`, and never a token.
+keeps the passkeys, the token hashes and the delegation rows in `passkeys.toml`, `0600`, and never a
+token.
 
 **A path under `/api/guest/` asks for a lease in place of the owner**
 ([ADR-0048](../../docs/adr/0048-a-guest-joins-a-live-session-by-link.md) decisions 3 and 5, Y-841).
@@ -62,6 +63,25 @@ body and in no cookie. `identify` names its caller `Who::Reader`. Three rules bi
 - **Its row keeps SHA-256 of `passkey::READS` and the token, and a full row keeps SHA-256 of the
   token.** A daemon older than the field reads the row as a full session. `READS` ends in a NUL,
   which no cookie can hold, so no token matches the row there.
+
+**A hub account may hold a delegation**
+([ADR-0049](../../docs/adr/0049-the-owner-delegates-chat-threads-to-a-hub-account.md), Y-848).
+`presented` passes another account on the socket as `Presented::Delegate` while a live row in
+`passkeys.toml` names its uid and the account that uid resolves to. `identify` names it
+`Who::Delegate`, and its caller is this machine. Three rules bind it:
+
+- **The gate denies it by default.** `write::delegate_may` lists the `/delegated…` routes, and
+  every other route and every upgrade is a 403 from `Refused::DelegateScope`. A new route is
+  closed to a delegate until that list names it.
+- **Every check of a caller refuses it**: `allowed`, `reading`, `allowed_socket`,
+  `signed_in_socket`, `tasks.rs`'s `scoped` and `seen`, and each `match` on `Who` in `mcp.rs` and
+  `passkey.rs`. A new `match` on `Who` does not compile until it decides for `Delegate`.
+- **[`tests/common/routes.rs`](tests/common/routes.rs) lists every `/api` route** with who
+  reaches it. A unit test in `write.rs` reads the router sources and fails on a route that the
+  table does not hold, and `tests/delegation.rs` walks the table on the socket as a delegate.
+  Add a route to the table in the change that adds the route.
+
+The section *The routes that lend Chat threads* has the rest.
 
 **The dashboard's origin is `https://<MagicDNS>:8443` unless `YANTRA_ORIGIN` names one** (ADR-0044,
 amended 2026-11-12). `main.rs` reads it from `/etc/yantra/daemon.env` once at start, and
@@ -1211,6 +1231,71 @@ cookie.
 - The tests are in `main.rs`, over the whole `app` and the real gate, with a paused clock. One
   test upgrades the guest's socket on a real listener. The `Watcher`'s tests are in `chat.rs`.
 
+## The routes that lend Chat threads
+
+[`delegation.rs`](src/delegation.rs) (Y-848,
+[ADR-0049](../../docs/adr/0049-the-owner-delegates-chat-threads-to-a-hub-account.md)) lets the
+owner lend one hub account *start*, *steer* and *stop* on Chat threads in named workspaces. The
+name is *delegation*: `tasks.rs` and `yantra_core::delegate` are ADR-0033's delegated tasks.
+
+- **The row is in `passkeys.toml`**, as `[[delegation]]`: the account, its uid, the passkey that
+  approved it, when it was made and when it ends, the permission mode, and each workspace with
+  the machine and the GitHub repository it had at approval. It holds no secret. An account holds
+  one row, and a new approval replaces it. Removing a passkey drops each row it approved.
+- **An approval needs a full session cookie and a fresh passkey assertion.**
+  `POST /api/delegations/approve/start` takes `{account, workspaces, days, mode}` and answers a
+  passkey prompt. `passkey::Ceremony::Delegate` holds those terms beside the challenge, for 5
+  minutes. `POST …/approve/finish` takes `{ceremony, credential, terms}`. Terms that differ from
+  the ceremony's are a **400**, and so is an assertion that does not verify. The socket's owner
+  class has no cookie, so it gets a **403** that names the dashboard. No CLI verb makes a row.
+- **The start checks the account and each workspace first.** The account exists, and it is not
+  root, the daemon's own account, the proxy account or a member of the `yantra` group
+  (`Authoriser::delegable`, on a blocking thread). The days are 1, 7 or 30. Each workspace
+  loads and has a GitHub repository, which the daemon reads over ssh. No ADR-0040 grant exists
+  until Y-693, so that exclusion has nothing to check.
+- **`GET /api/delegations` lists the rows** with each one's last 50 uses and last 10 refused
+  calls, behind `reading()`. `DELETE /api/delegations/{account}` revokes behind `allowed()`, with
+  no fresh tap. They are `yantra delegation list` and `yantra delegation revoke`.
+- **The delegate's routes are under `/api/delegated`**, and each handler asks `delegate()`
+  itself: `GET /delegated` (its own delegation), `GET` and `POST /delegated/threads`,
+  `GET /delegated/threads/{thread}`, `POST …/prompt`, `POST …/stop` and `GET …/wait`. The owner
+  class gets a **403** there. They are `yantra chat new --prompt`, `chat send`, `chat stop` and
+  the task tools of `yantra mcp` on the socket.
+- **Each use is checked again.** The workspace is in the row and still has the row's machine. A
+  start also reads the repository again, and a thread's store row must name the row's machine and
+  repository. A thread is in reach only when its store row's `opened_by` is the account. Every
+  other thread, the owner's and a missing one, gets one **403** with one text. A home thread is
+  never in reach. An `issue` must be in the workspace's own repository, because the daemon reads
+  it with its own grant.
+- **The body names a workspace or a thread, and a prompt.** Each body is read under
+  `deny_unknown_fields`, so a mode, a model, a harness or a machine is a **400**. A prompt over
+  16 KiB is a **413**. The daemon supplies the rest: Claude, the row's mode, no model.
+- **A prompt enters `chat::lend`**, which reaches `chat::begin` as a `turn` frame does, so the
+  turn is an ordinary Chat turn. A prompt to a thread whose turn runs is held, as the composer's
+  queue holds one. `chat::joined` gives held turns the narrowest mode held when one of them is a
+  delegate's.
+- **The budget is in memory.** One lock reserves a prompt before any await: 3 turns at one time
+  and 30 prompts in 24 hours for each account. Past either is a **429** that names `running` or
+  `daily`. A prompt that started no turn gives its place back. A debug build reads
+  `YANTRA_DELEGATION_DAILY` to lower the 30, for `tests/delegation.rs`.
+- **A task follows each prompted thread**, and it is the one place here that reads a machine
+  after a prompt. When no turn runs or waits in the thread, it reads the last assistant message
+  and the pull request of the thread's branch, and keeps both in memory. `GET …/threads/{thread}`
+  and the wait read that memory and the store, never ssh (ADR-0019). A restart forgets the
+  budget, the uses and each last message.
+- **A revoke drops the row first.** Then it forgets the account's memory, which ends each open
+  wait with a **403**, and it sends `stopAll` to each thread the account opened. The threads and
+  the worktrees stay. `passkey::removed` calls the same function. A row that ends by date leaves
+  the file in `main.rs`'s one-minute sweep, and a running turn is left to finish.
+- **One push for each change, none for each use.** `notify::told` sends *Delegation approved*,
+  *revoked* or *ended*. The body names the account and a count, and never a workspace.
+- **Q5.** One line for each use names the account, the action, the workspace, the thread, and
+  the prompt's length and SHA-256. No line and no route holds the prompt.
+- **A thread row on the wire carries `openedBy`**, and the Chat shows *started by biswa on
+  yantra-box* from it.
+- [`tests/delegation.rs`](tests/delegation.rs) is ADR-0049's done test: `yantrad` under its unit
+  in podman, with the hub as its own machine, four accounts and a soft authenticator.
+
 ## The dashboard's types are checked against these routes, not trusted to match
 
 `contract.rs` (Y-124) drives the real `api::router()` over a fake snapshot and commits every answer
@@ -1272,7 +1357,10 @@ the peer's uid is the gate.
 - **The daemon's own uid, or a member of the group `yantra`, is this machine.** The caller is `whois`
   of the first bound address. The header is ignored. Membership is the primary gid or the group's
   member list, read with `nix` on a blocking thread (I-13); a lookup that fails refuses.
-- **Any other uid, or none, is a 403** on every route but the two join routes.
+- **Any other uid, or none, is a 403** on every route but the two join routes. The one exception
+  is an account that holds a delegation (ADR-0049): it reaches the `/api/delegated` routes, and
+  its 403 on every other route says so. The refusal of an account with no delegation names
+  Settings, Delegations.
 
 Three costs follow, and each is ADR-0042's. A Chat turn or a session on this machine reaches
 `/api/mcp` as its own account, so it is refused until ADR-0040. A Vite proxy on this machine gets 403
@@ -1286,7 +1374,7 @@ or not anyone is looking, so a handler that calls `sessions::list` per request t
 into a permanent ssh storm. `refresh.rs` looks on its own schedule; a handler clones the snapshot and
 reads memory. **Never `await` ssh inside a handler.**
 
-**Fourteen things hold ssh anyway, and each says so where it does it.** `write.rs` awaits it because a
+**Fifteen things hold ssh anyway, and each says so where it does it.** `write.rs` awaits it because a
 person tapped a button once. `terminal.rs` holds a connection open for as long as someone is looking
 at a terminal — and pays for it *after* the upgrade has answered, in a task belonging to the socket
 rather than to a request. **`write.rs`'s probe route is the third, and it is a read**
@@ -1352,11 +1440,16 @@ bounded `claude -p` that answers `initialize` and exits. The composer asks once 
 reads the clone session's pane every 3 s until `git clone` ends, for at most an hour. A person
 started that clone, and the task ends with it.
 
+**Y-848 is the fifteenth, on the tasks licence.** `POST /api/delegated/threads` and
+`POST …/prompt` await ssh, because each is a write that a delegate sends once. A task reads the
+thread's last message and pull request when its turn ends. The delegated `GET`s and the wait read
+memory and the store.
+
 **`room_read` waits beside the tasks licence, and holds no ssh at all** (Y-534). Its wait is in
 memory, it ends at 50 s or when the daemon shuts down, and a `room_send` spawns its wakes as tasks
 rather than awaiting them.
 
-None of the fourteen licenses a **read handler** that awaits ssh, which is still the bug this module
+None of the fifteen licenses a **read handler** that awaits ssh, which is still the bug this module
 exists to prevent. ADR-0019 sets the test for the next candidate, and it is two halves rather than
 one: **a person initiated it, and nothing polls it.** A route a page calls on a timer fails the
 second half however it is spelled, and choosing `POST` does not rescue it.
