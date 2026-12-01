@@ -339,9 +339,10 @@ const inSettings = (pathname: string) => pathname === '/settings' || pathname.st
 export function transitionTypes({ fromLocation, toLocation }: TransitionInfo): string[] | false {
   if (matchMedia('(prefers-reduced-motion: reduce)').matches) return false
   if (!fromLocation || fromLocation.pathname === toLocation.pathname) return false
-  // Y-732: tabs are peers, so they fade through; a slide says one page opened from another.
-  if (isDestination(fromLocation.pathname) && isDestination(toLocation.pathname)) return ['tab']
   const back = (toLocation.state.__TSR_index ?? 0) < (fromLocation.state.__TSR_index ?? 0)
+  // Y-732, Y-847: a tab is reached from the rail or the bar, from anywhere, so it
+  // fades through; only history going back to it says the page under it closed.
+  if (isDestination(toLocation.pathname) && (!back || isDestination(fromLocation.pathname))) return ['tab']
   // The direction stays as the phone's fallback, where the list and the detail are separate pages.
   const direction = back ? 'back' : 'forward'
   return inSettings(fromLocation.pathname) && inSettings(toLocation.pathname) ? ['pane', direction] : [direction]

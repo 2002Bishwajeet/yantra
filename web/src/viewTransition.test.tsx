@@ -53,6 +53,9 @@ describe('transitionTypes', () => {
     expect(transitionTypes({ fromLocation: at('/', 0), toLocation: at('/machines', 1) })).toEqual(['tab'])
     expect(transitionTypes({ fromLocation: at('/machines', 1), toLocation: at('/', 0) })).toEqual(['tab'])
   })
+  it('fades through to a tab from a page under another tab', () => {
+    expect(transitionTypes({ fromLocation: at('/m/pi-5', 2), toLocation: at('/usage', 3) })).toEqual(['tab'])
+  })
   it('pushes forward into a page under a tab', () => {
     expect(transitionTypes({ fromLocation: at('/machines', 1), toLocation: at('/m/pi-5', 2) })).toEqual(['forward'])
   })
@@ -128,10 +131,17 @@ describe('the shell chrome stays out of the slide', () => {
     expect(block).toMatch(/\.rail\b[^;]*view-transition-name: shell-rail/)
     expect(block).toMatch(/\.m3-rail\b[^;]*view-transition-name: shell-rail/)
   })
-  it('gives the Settings pane its own group and stills the root for a pane change', () => {
+  it('moves only the content slot, never the whole page', () => {
+    const shellCss = readFileSync(resolve(process.cwd(), 'src/shell/Shell.css'), 'utf8')
+    const block = shellCss.slice(shellCss.indexOf(':root:active-view-transition {'))
+    expect(block).toMatch(/\.shell__main \{ view-transition-name: shell-main/)
+    expect(block).toMatch(/view-transition-old\(root\),\s*&::view-transition-new\(root\),\s*&::view-transition-group\(shell-main\) \{ animation: none/)
+    expect(shellCss).not.toMatch(/view-transition-(old|new)\(root\) \{ animation-name/)
+  })
+  it('gives the Settings pane its own group and stills the slot for a pane change', () => {
     const shellCss = readFileSync(resolve(process.cwd(), 'src/shell/Shell.css'), 'utf8')
     const block = shellCss.slice(shellCss.indexOf('active-view-transition-type(pane)'))
     expect(block).toMatch(/\.settings__pane \{ view-transition-name: settings-pane/)
-    expect(block).toMatch(/view-transition-old\(root\),\s*&::view-transition-new\(root\) \{ animation: none/)
+    expect(block).toMatch(/view-transition-old\(shell-main\),\s*&::view-transition-new\(shell-main\) \{ animation: none/)
   })
 })

@@ -128,6 +128,42 @@ test.describe('route changes with motion', () => {
   })
 })
 
+/** Y-847: a rail or bar tap changes the slot, not the page. */
+const watchPseudos = (page: Parameters<typeof scenario>[0]) =>
+  page.addInitScript(() => {
+    const seen: string[] = []
+    Object.assign(window, { pseudos: seen })
+    const start = document.startViewTransition.bind(document)
+    document.startViewTransition = ((arg: unknown) => {
+      const run = start(arg as never)
+      void run.ready.then(() => {
+        for (const a of document.getAnimations()) seen.push((a.effect as KeyframeEffect).pseudoElement ?? '')
+      })
+      return run
+    }) as typeof document.startViewTransition
+  })
+
+test.describe('a tab change from a page under another tab', () => {
+  test.use({ reducedMotion: 'no-preference' })
+
+  test('fades the slot through and leaves the page still', async ({ page, size }) => {
+    test.skip(size !== 'desktop', 'a phone hides its bar on a pushed page; the desktop links are enough')
+    await scenario(page, 'busy')
+    await watchTransitions(page)
+    await watchPseudos(page)
+    await goMachines(page, size)
+    await page.locator('a[href^="/m/"]').first().click()
+    await expect(page.getByRole('heading', { level: 1 })).not.toHaveText('Machines')
+    await page.getByRole('link', { name: 'Usage' }).first().click()
+    await expect(page.getByRole('heading', { level: 1, name: 'Usage' })).toBeVisible()
+    await page.waitForFunction(() => document.getAnimations().length === 0)
+    expect((await transitions(page)).at(-1)?.[0]).toBe('tab')
+    const pseudos = await page.evaluate(() => (window as unknown as { pseudos: string[] }).pseudos)
+    expect(pseudos.filter((name) => /\(root\)/.test(name))).toEqual([])
+    expect(pseudos.some((name) => name.includes('(shell-main)'))).toBe(true)
+  })
+})
+
 test.describe('a Settings category change with motion', () => {
   test.use({ reducedMotion: 'no-preference' })
 
@@ -157,7 +193,7 @@ test.describe('a Settings category change with motion', () => {
     await page.waitForFunction(() => document.getAnimations().length === 0)
     const pseudos = await page.evaluate(() => (window as unknown as { pseudos: string[] }).pseudos)
     // Nothing runs on the root, where the list lives; the pane animates in its own group.
-    expect(pseudos.filter((name) => /^::view-transition-(old|new)\(root\)/.test(name))).toEqual([])
+    expect(pseudos.filter((name) => /^::view-transition-(old|new)\((root|shell-main)\)/.test(name))).toEqual([])
     expect(pseudos.some((name) => name.includes('(settings-pane)'))).toBe(true)
     await expect(list).toHaveAttribute('data-same', '')
     expect(await list.boundingBox()).toEqual(before)
