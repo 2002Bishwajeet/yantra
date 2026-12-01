@@ -313,6 +313,29 @@ knob on a box on the desk.
 
 ---
 
+## What the daemon writes
+
+The root `CLAUDE.md` §B1 says the daemon persists no fleet state and links here for the list. This list moved from §B1 on 2026-12-01 (Y-861). Each new file or store needs a dated line here and an ADR.
+
+**The daemon persists nothing about the fleet except its Chat threads.** The `rusqlite` row in
+the stack table of [ADR-0004](adr/0004-rust-for-the-daemon.md) was not built for Y-044; see its 2026-08-02 amendment. It writes exactly one file, and that file is
+configuration rather than state —
+[ADR-0021](adr/0021-the-relay-is-written-to-an-environment-file.md) and the 2026-08-22 amendment
+beside the first. **Since 2026-10-19 it also writes the owner's dashboard layout**, a preference
+with no fleet state and no secret ([ADR-0036](adr/0036-the-dashboard-layout-syncs-through-the-daemon.md)). **Since 2026-10-20 it also writes each room's definition**
+to `~/.config/yantra/rooms/<name>.toml`, with no message, no fleet state and no secret
+([ADR-0039](adr/0039-a-room-is-a-shared-project.md)). **Since 2026-11-09 it also writes
+`~/.config/yantra/passkeys.toml`**, with passkey public keys, session token hashes and delegation rows only, no fleet
+state and no secret value ([ADR-0044](adr/0044-a-write-needs-the-owners-passkey.md)). The appliance may keep a conversation history that the daemon never touches —
+[ADR-0032](adr/0032-the-appliance-keeps-the-conversation-history-encrypted.md).
+**Since 2026-11-09 the daemon also keeps one store**, `~/.local/state/yantra/threads.sqlite`: one row per Chat
+thread with its session id, title, machine, status and GitHub repository, one row per clone that
+Yantra completed, and no message text and no secret
+([ADR-0045](adr/0045-the-hub-keeps-a-thread-store.md)).
+**Since 2026-11-20 it also writes the Web Push signing key** to `/etc/yantra/daemon.env`, beside the
+relay and the grant, and keeps each device's push subscription in the thread store, with no fleet
+state ([ADR-0047](adr/0047-the-dashboard-gets-web-push.md)).
+
 ## Read next
 
 - [`README.md`](../README.md) — install and usage

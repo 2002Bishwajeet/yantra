@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Y-835: the build loop reads the real box before it builds (CLAUDE.md §B7), with the owner's read-only session
+# Y-835: the build loop reads the real box before it builds (docs/build-loop.md), with the owner's read-only session
 # (ADR-0044's note of 2026-11-24). It opens pages and presses nothing.
 #   look.sh <out dir> [route...]   a PNG and a TXT of each route, WebKit at 390 px and Chromium at 1440 px.
 #                                  With no route it shoots the pages the owner uses; look.mjs holds the list.
