@@ -14,6 +14,8 @@
 #                                       the daemon sees a copy of the owner's workspaces; when a branch changes the session
 #                                       screen and the owner has none, the copy gets the workspace `walk`: the clone that
 #                                       gate.sh keeps on the gate host (Y-757)
+#                                       the workspace `walk` gets one real Chat turn, which reads one file and
+#                                       changes none, so a thread is there to shoot (Y-856); `down` removes it
 #                                       This daemon runs as you with your ssh config, and no agent reports to it. It cannot show
 #                                       a check that only the hub's own account or an agent's report can fail (Y-740)
 #   walk.sh shoot <worktree> <route>... screenshots and the visible text of each route, WebKit at 390 px, Chromium at
@@ -26,6 +28,7 @@
 #                                       for the Stop in the session header (Y-755)
 #                                       and the first workspace's screen, its More menu open, and on the phone the
 #                                       measured top of the conversation (Y-757)
+#                                       and the thread of the turn that `up` ran in the workspace `walk` (Y-856)
 #                                       /machines also shoots the page of each machine whose card lists a failing check (Y-740)
 #                                       or what ssh said, and the page of each phone, tablet and Windows PC of the owner's,
 #                                       which the list hides (Y-775)
@@ -104,12 +107,14 @@ print(next((p["TailscaleIPs"][0] for p in (s.get("Peer") or {}).values()
   ws=${XDG_CONFIG_HOME:-$HOME/.config}/yantra/workspaces
   rm -rf "$dir/workspaces" && mkdir -p "$dir/workspaces"
   cp "$ws"/*.toml "$dir/workspaces/" 2>/dev/null || true
+  own=
   if session_changed "$wt" && [ -d "$ws" ] && [ -z "$(ls "$dir/workspaces")" ]; then
     # gate.sh keeps a clone of this repository on the gate host, so the workspace names a real machine and a real repository.
     gate=${GATE_HOSTS:-yantra-box}
     gate=${gate%% *}
     if repo=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$gate" 'git -C ~/yantra-gate/yantra rev-parse --show-toplevel' 2>/dev/null); then
       printf 'machine = "%s"\nrepo = "%s"\n' "$gate" "$repo" >"$dir/workspaces/walk.toml"
+      own=1
     else
       echo "walk: $gate has no clone at ~/yantra-gate/yantra, so the walk has no workspace of its own" >&2
     fi
@@ -184,6 +189,12 @@ print(next((p["TailscaleIPs"][0] for p in (s.get("Peer") or {}).values()
       grep -q '"state":"running"' <<<"$(curl -sf "http://127.0.0.1:$port/api/workspaces/walk-running/status")" ||
         echo "walk: walk-running does not read as running, so no page shows Stop; see /api/workspaces/walk-running/status" >&2
     fi
+    # Y-856: an empty Chat shows no bubble, no prose and no tool line. Only the walk's own workspace gets the turn.
+    if [ -n "$own" ]; then
+      node "$here/walk-turn.mjs" "http://127.0.0.1:$port" walk \
+        'Read Cargo.toml with the Read tool. Then say in two sentences which crates this workspace builds. Change no file.' \
+        >"$dir/thread" || echo "walk: the Chat turn did not complete, so the thread's screen may hold no answer" >&2
+    fi
     echo "http://127.0.0.1:$port"
     exit 0
   done
@@ -223,6 +234,8 @@ if names: print("/w/" + quote(names[0], safe=""))' 2>/dev/null) || work=
       echo "walk: the fleet has no workspace, so no session screen is shot" >&2
     fi
   fi
+  # Y-856: the turn that `up` ran is shot on its thread's own screen.
+  [ ! -s "$dir/thread" ] || set -- "$@" "/w/walk?thread=$(head -1 "$dir/thread")"
   # Y-755: the session header holds the third Stop, so its page is shot beside Fleet and the dashboard.
   if [ -f "$dir/workspaces/walk-running.toml" ]; then
     for route in /w/walk-running /w/walk-running@dark; do
@@ -242,6 +255,13 @@ if names: print("/w/" + quote(names[0], safe=""))' 2>/dev/null) || work=
 down)
   dir="$(realpath "$1")/.walk"
   [ -f "$dir/daemon.pid" ] || exit 0
+  # Y-856: the thread of the walk's turn goes, with its worktree and its branch on the gate host.
+  if [ -s "$dir/thread" ]; then
+    thread=$(head -1 "$dir/thread")
+    curl -sf --max-time 60 -X DELETE "http://127.0.0.1:$port/api/workspaces/walk/threads/$thread" >/dev/null ||
+      echo "walk: the daemon did not remove the Chat thread $thread of the workspace walk; it stays on the gate host" >&2
+  fi
+  rm -f "$dir/thread"
   kill -TERM -- "-$(cat "$dir/daemon.pid")" 2>/dev/null || true
   for s in walk-running walk-unclaimed; do
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$mac" "$(walk_tmux) kill-session -t $s" 2>/dev/null || true
