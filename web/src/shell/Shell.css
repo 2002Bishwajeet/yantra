@@ -401,7 +401,8 @@
   /* The UA blends the two root images with plus-lighter; two opaque images
      would add up and flash the background. */
   &::view-transition-old(root),
-  &::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+  &::view-transition-new(root),
+  &::view-transition-group(root) { animation: none; mix-blend-mode: normal; }
   &::view-transition-group(shell-main) { animation: none; }
 }
 
