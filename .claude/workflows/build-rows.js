@@ -527,7 +527,8 @@ if (merged.length && !DRY) {
 1. In tracker.md set each row to 🔵 review and add "**Merged ${TODAY}** by the build loop (#<pr>)." with one line on what shipped. Update the row; never add a second one. Then check: grep -oE '^\\| Y-[0-9]+ \\|' tracker.md | sort | uniq -d prints nothing.
 2. Append one entry per row to docs/session-log.md for ${TODAY}, in the style of the entries above it.
 3. Read each PR's diff (gh pr diff <pr>). Where it changed what a crate's llms.txt or README.md, the root llms.txt or README.md says, update that sentence (CLAUDE.md §B5). Change nothing else.
-4. Commit "build loop: record the wave of ${TODAY}", no AI attribution. Push, open a PR with that title, and run bash ${REPO}/.claude/workflows/merge-when-green.sh <pr> "build loop: record the wave of ${TODAY} (#<pr>)". Then run git worktree remove from ${REPO}.${RULES(`${WT_ROOT}/build-loop-record-${TODAY}`).replace(/- Do not edit tracker.md[^\n]*\n/, '')}`,
+4. Move every ✅ done, ✅ closed or ⚫ dropped row from tracker.md §3 to the archive file of its milestone in docs/archive/ (m14-m18.md for M14 to M18, m19.md for M19 or later and rows with no milestone), verbatim, and update that file's header with the date, Y-862 and the row count. Then run the uniq -d check from step 1 and grep that no moved id stays in tracker.md.
+5. Commit "build loop: record the wave of ${TODAY}", no AI attribution. Push, open a PR with that title, and run bash ${REPO}/.claude/workflows/merge-when-green.sh <pr> "build loop: record the wave of ${TODAY} (#<pr>)". Then run git worktree remove from ${REPO}.${RULES(`${WT_ROOT}/build-loop-record-${TODAY}`).replace(/- Do not edit tracker.md[^\n]*\n/, '')}`,
     { label: 'record', phase: 'Record', model: 'sonnet', effort: 'medium' },
   )
 }

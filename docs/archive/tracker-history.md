@@ -130,3 +130,69 @@ re-scope is in [§2](#2-milestones).
 - **[Y-121](docs/archive/m4-m5.md#m5--control-from-the-phone-buildable-work-finished-2026-08-03)** — **renumbered from Y-120** on 2026-08-03, two parallel changes having reached for the same free number. **Every table on the page becomes labelled blocks below `48rem`** — the shape belongs to [`DataTable`](web/src/components/DataTable.tsx) and no table can opt out of it. This bullet used to say *only the workspaces table*, which was the framing the row was opened with, restated here after the row had already falsified it ([Y-138](docs/archive/m6-m7.md)). **What is unmeasured is everything except workspaces**: every pixel Y-121 recorded is the workspaces table's, so machines, sessions and agents have the blocks by construction and by nobody's measurement.
 - **[Y-311](docs/archive/m11-m13.md#moved-2026-09-04-y-328--the-rows-that-closed-m11-m12-and-m13)** — **`/usage` changed behaviour**: a session with any unpriced model now shows tokens and no dollar line, where a partial sum shipped before. It reverses in one predicate, and the owner has not yet said which to keep.
 - **[Y-326](docs/archive/m11-m13.md#moved-2026-09-04-y-328--the-rows-that-closed-m11-m12-and-m13)** — the shared `CARGO_TARGET_DIR` is gone from every `just` recipe, so **each worktree carries its own `target/` again** and the disk it saved comes back; pruning finished worktrees is the remedy.
+
+## Moved on 2026-12-01 (Y-862)
+
+The research index and the ADR index left [`tracker.md`](../../tracker.md) because [`docs/research/`](../research/README.md) and [`docs/adr/`](../adr/) hold them. The closed milestones in §2 are under [Closed milestones](#closed-milestones). Links inside the tables were written relative to the repo root.
+
+### Research index (was §4)
+
+| # | Topic | File | Status | Key question it must answer |
+| --- | --- | --- | --- | --- |
+| R1 | Tailscale / Headscale inventory | [01](docs/research/01-tailscale-inventory.md) | ✅ done | Does Tailscale give live CPU/RAM/battery, or must Yantra ship its own agent? → **Zero telemetry. Agent required.** Verified absent from `ipnstate.PeerStatus`, the full 235 KB API v2 OpenAPI spec, *and* `tailscale metrics`. |
+| R2 | tmux sessions & terminal streaming | [02](docs/research/02-tmux-sessions.md) | ✅ done | How do we stream a live terminal to a browser with least work? → **Daemon-side PTY + xterm.js over WebSocket**, with the PTY on the daemon side rather than a native addon in the web stack. Control mode deferred to v2 as the scaling transport; ttyd rejected as primary. |
+| R3 | AI agent CLIs | [03](docs/research/03-ai-agent-clis.md) | ✅ done | Is "resume exactly where it left off" actually possible across all 5 agents? → **Not uniformly.** Only Claude Code & Gemini let you *preset* a session id; Codex & OpenCode force capture-after-launch; Aider has no session concept at all. |
+| R4 | Workspace prior art | [04](docs/research/04-workspace-prior-art.md) | ✅ done | Why should Yantra exist instead of Coder / DevPod? → **Justified, but narrowly.** Coder's workspace is a Terraform build artefact; an always-on laptop it must never destroy is unrepresentable. Floor is coderd + Postgres + provisioners, sized for 1,000 users. |
+| R5 | Scheduling | [05](docs/research/05-scheduling.md) | ✅ done | What is the 100-line version of a scheduler for 5 machines? → **Filter→Score→Bind, ~100 lines.** 6 hard filters, 6 weighted signals summing to 100, deterministic tie-break, never queue. Everything else from Nomad/K8s explicitly rejected. |
+| R6 | Pi 5 feasibility: SSH, PTY, SQLite, hardware | [06](docs/research/06-runtime-feasibility.md) | ✅ done | What does the appliance actually need a systems language for? → **The hardware layer, nothing.** Pi 5 device-tree overlays hand the encoder and the LED strip to userspace as an evdev node and a char device; the kernel and RP1's PIO are the real-time layer. |
+| R7 | SSH exec over the system binary | [07](docs/research/07-ssh-transport.md) | ✅ done | How do you run one command over `ssh` and learn what actually happened? → **You cannot, unaided.** `ssh` reports a signal-killed command as 255 with empty stderr — `clientloop.c` has no `exit-signal` branch — so signal death, remote 255 and a dropped multiplexed connection are indistinguishable. Needs a sentinel. Separate argv buys nothing: `ssh` joins arguments and feeds the remote *login shell*. |
+| R8 | React + the compiler | [08](docs/research/08-react-and-the-compiler.md) | ✅ done | What does "latest React" actually mean today, and how is the compiler wired? → **19.2.8 + `babel-plugin-react-compiler` 1.0.0, and the config every guide shows is dead** — `react({ babel })` was removed in plugin-react 6. No SWC path, no Babel-free path. **Compiler bail-outs are silent** and react.dev's claim that an ESLint error implies a skip is false, measured. |
+| R9 | Component libraries | [09](docs/research/09-component-libraries.md) | ✅ done | Which choice keeps the look swappable when the design system arrives? → **shadcn in CSS-variable mode, and barely a dependency** — its table/alert/card/skeleton/empty/spinner are `dependencies: null`, identical across four presets. `oat.ink` is real (Oat UI, 10 KB, zero deps) and loses only because it is not React. |
+
+---
+
+
+### Decisions (was §5)
+
+Architecture decisions live in [`docs/adr/`](docs/adr/). Index:
+
+| ADR | Decision | Date | Status |
+| --- | --- | --- | --- |
+| [0001](docs/adr/0001-record-architecture-decisions.md) | Record architecture decisions | 2026-07-28 | accepted |
+| [0002](docs/adr/0002-project-name.md) | Project is named **Yantra (यन्त्र)** | 2026-07-28 | accepted |
+| 0003 | *withdrawn before it governed any code; the number is not reused* | 2026-07-28 | — |
+| [0004](docs/adr/0004-rust-for-the-daemon.md) | **Rust for the daemon, CLI and agent; TypeScript for the web UI** | 2026-07-28 | accepted |
+| [0005](docs/adr/0005-core-logic-in-a-library-crate.md) | Orchestration logic lives in a **library crate**; binaries stay thin | 2026-07-29 | accepted |
+| [0006](docs/adr/0006-ssh-exec-transport.md) | The SSH exec primitive: **system `ssh` + `ControlMaster`**, sentinel trailer, base64 payload | 2026-07-29 | accepted, amended by [0008](docs/adr/0008-withdraw-the-stdin-watchdog.md) |
+| [0007](docs/adr/0007-workspace-schema-v1.md) | Workspace schema v1 in TOML | 2026-07-29 | accepted, amended by [0010](docs/adr/0010-drop-branch-from-the-workspace-schema.md) |
+| [0008](docs/adr/0008-withdraw-the-stdin-watchdog.md) | The stdin-EOF watchdog is withdrawn | 2026-07-29 | accepted |
+| [0009](docs/adr/0009-machine-names-are-ssh-destinations.md) | A workspace's `machine` is an **ssh destination, not a Yantra identifier** — the Tailscale inventory observes, never resolves | 2026-07-30 | accepted |
+| [0010](docs/adr/0010-drop-branch-from-the-workspace-schema.md) | **`branch` is dropped** — it was parsed and never acted on; branch selection returns in M3 as worktrees, not checkouts | 2026-07-30 | accepted |
+| [0011](docs/adr/0011-claude-code-runs-as-a-tui-in-tmux.md) | **Claude Code runs as a TUI in tmux; the transcript JSONL is the log** — no headless path in M3. Closes Q7/Y-024 | 2026-07-30 | accepted |
+| [0012](docs/adr/0012-the-cli-and-the-daemon-are-two-callers-of-one-library.md) | **The CLI and the daemon are two callers of one library** — the CLI keeps calling `yantra_core` in-process | 2026-07-31 | accepted |
+| [0014](docs/adr/0014-react-with-the-compiler-for-the-web-ui.md) | **React with the compiler for the web UI**, and a token seam so the design system stays swappable | 2026-08-01 | accepted |
+| [0015](docs/adr/0015-resume-forks-the-conversation.md) | **`resume` forks the conversation rather than resuming a session id** — `--continue --fork-session --session-id <uuid>`, measured on 2.1.220; extends [0011](docs/adr/0011-claude-code-runs-as-a-tui-in-tmux.md)'s *Launch* bullet | 2026-08-02 | accepted |
+| [0016](docs/adr/0016-the-dashboard-writes-and-tailscale-identity-authorises-it.md) | **The dashboard writes, and Tailscale identity authorises it** — a write is allowed only from a node owned by this daemon's own user and carrying no tags, resolved **live** rather than from the 30 s snapshot, and refused when `tailscale` cannot answer. **It rejects nothing on this tailnet today** — six nodes, one user, no tags, measured — and says so; the value is that a shared node, a tagged CI runner or a second invited user each arrive through an admin console that this repository never sees. | 2026-08-02 | accepted 2026-08-03 |
+| [0013](docs/adr/0013-the-heartbeat-carries-only-what-placement-scores.md) | **The heartbeat carries only what placement scores** — seven fields, identity from the source address | 2026-07-31 | accepted 2026-08-03 |
+| [0017](docs/adr/0017-the-forwarded-address-is-the-caller-when-the-hop-is-ours.md) | **The forwarded address is the caller, when the hop is ours** — the caller's address is the TCP peer, unless that peer is one of the daemon's own bind addresses, in which case it is `X-Forwarded-For`. **Amends [0016](docs/adr/0016-the-dashboard-writes-and-tailscale-identity-authorises-it.md)**'s decisions 2 and 4 in how the address is *obtained*; the predicate, the live lookup and the closed failure are untouched. Measured against `tailscale` 1.98.9: `serve` **replaces** the header with the connection's real source, and sets **no** `Tailscale-User-*` header at all for a tagged node — so the address is the only channel a tagged caller announces itself through. | 2026-08-03 | accepted 2026-08-05 |
+| [0018](docs/adr/0018-the-tmux-server-carries-the-macos-login-session.md) | **On macOS the tmux server carries the login session, and Yantra gains no second transport** — the Mac's tmux server is started by the user's login session, so the panes it forks are already in `gui/<uid>`; ssh keeps its monopoly and `yantra-agent` stays a reporter. **Closes [Y-122](docs/archive/m6-m7.md), whose deliverable was the decision; R-21 stays open until the code ships** — [Y-151](docs/archive/m6-m7.md) for §1 and §5, M7 for §7's launchd job | 2026-08-03 | accepted 2026-08-05 |
+| [0019](docs/adr/0019-a-probe-that-asks-a-machine-is-a-post.md) | A probe that asks a machine on demand is a `POST` | 2026-08-11 | accepted |
+| [0020](docs/adr/0020-a-raw-write-only-from-broken-to-valid.md) | **A raw write moves a workspace file from broken to valid, and nowhere else** — the one case `workspace::update` cannot serve, because it loads the file before it writes it. Authorisation stays [0016](docs/adr/0016-the-dashboard-writes-and-tailscale-identity-authorises-it.md)'s | 2026-08-22 | accepted 2026-08-11 |
+| [0021](docs/adr/0021-the-relay-is-written-to-an-environment-file.md) | **The relay is written to an environment file the unit reads** — `/etc/yantra/daemon.env`, `0600`, owned by the daemon's account. **Bends two of this repo's own rules on purpose**: §B4's *never store secrets* and Y-044's *the daemon persists nothing* | 2026-08-22 | accepted 2026-08-22 |
+| [0022](docs/adr/0022-a-socket-may-address-a-session-rather-than-a-workspace.md) | **A socket may address a session rather than a workspace** — a terminal reaches any tmux session on any machine the fleet asks, on the same authoriser as the workspace socket; it attaches and never creates | 2026-09-03 | accepted 2026-09-03 |
+| [0023](docs/adr/0023-the-github-grant-lives-beside-the-relay.md) | **The GitHub grant lives beside the relay** — the daemon obtains a non-expiring OAuth App token by the device flow, writes it to `/etc/yantra/daemon.env` as `YANTRA_GITHUB_TOKEN`, reads GitHub's API with it and never sends it to a machine; a clone uses the machine's own git credential | 2026-09-06 | accepted 2026-09-06 |
+| [0024](docs/adr/0024-the-dashboard-is-material-3-built-by-hand.md) | **The dashboard is Material 3, built by hand on Base UI, TanStack and tokens** — supersedes ADR-0014's component and styling rows; tokens are the seam, Material's numbers win over the brief's, preferences are browser-local, Playwright with axe at three sizes is the proof | 2026-09-06 | accepted 2026-09-06 |
+| [0025](docs/adr/0025-the-daemon-remembers-what-it-pushed.md) | **The daemon remembers the last events it pushed** — a 50-event ring buffer in memory at `GET /api/notifications`, read state in the browser, nothing on disk | 2026-09-06 | proposed |
+| [0026](docs/adr/0026-the-chat-is-a-stream-json-bridge-in-the-daemon.md) | **The chat is a `stream-json` bridge in the daemon** — `claude -p` over the ssh transport, a Rust event model on T3 Code's vocabulary, a socket beside the terminal socket, drawn in `web/src/m3/`; ADR-0011's tmux session and Terminal tab stay | 2026-09-07 | accepted 2026-09-07, on §8's condition |
+
+**Still to write.** Numbers are assigned when an ADR is written, never reserved — this list had
+drifted a full four rows out of step with `docs/adr/` before it was rebuilt on 2026-07-30, because
+planned decisions were holding numbers that written ones then took.
+
+| Decision | Blocked on |
+| --- | --- |
+| ~~Machine telemetry~~ | ✅ **written 2026-07-31 as [ADR-0013](docs/adr/0013-the-heartbeat-carries-only-what-placement-scores.md)** and **accepted by the owner 2026-08-03** (Y-103). Nothing is left to write here. |
+
+---
+
+

@@ -35,7 +35,7 @@ summarises another. These are the full texts, with their reasons, of the rules t
   be opened without targeted line offsets.
 - **Prune closed rows into [`docs/archive/`](archive/) as they accumulate**, not only when a
   milestone closes — one file per milestone, whose header records what moved and what deliberately
-  stayed behind.
+  stayed behind. The build loop's record PR does this each wave: it moves every ✅ or ⚫ row (Y-862).
 - **A milestone does not close until the whole-system documents say what shipped.**
   [`docs/architecture.md`](architecture.md), the root [`README.md`](../README.md) and
   [`llms.txt`](../llms.txt) describe *state* rather than a change, so the rule above never catches them —
