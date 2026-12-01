@@ -218,7 +218,7 @@ for (const [label, path, scrolls] of [
           const scrim = parseFloat(getComputedStyle(el, '::before').height)
           // The text, not its box: the intro and a turn can run past the block that holds them.
           const last = Math.max(
-            ...[...el.previousElementSibling!.querySelectorAll('p, .turn, .chat__tool')].map((one) => one.getBoundingClientRect().bottom),
+            ...[...el.previousElementSibling!.querySelectorAll('p, .turn, .chat__tool-line')].map((one) => one.getBoundingClientRect().bottom),
           )
           return el.getBoundingClientRect().top - scrim - last
         })

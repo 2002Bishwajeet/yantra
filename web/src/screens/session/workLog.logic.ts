@@ -1,24 +1,12 @@
 /*
- * The grouping adapts T3 Code's MessagesTimeline.logic work groups and its formatWorkingTimer:
+ * The end line adapts T3 Code's formatWorkingTimer:
  * https://github.com/pingdotgg/t3code/blob/main/apps/web/src/components/chat/MessagesTimeline.logic.ts
  * Copyright (c) 2026 T3 Tools Inc. Used under the MIT licence; the full text is in
  * THIRD_PARTY_NOTICES.md at the repository root.
  */
-import type { Entry, Message, Timeline, Tool } from './timeline'
+import type { Entry, Timeline } from './timeline'
 
-export type Folded = Tool | (Message & { who: 'agent' | 'thinking' })
-
-export type Row =
-  | { kind: 'entry'; entry: Entry }
-  | {
-      kind: 'work'
-      id: string
-      turn: number
-      items: Folded[]
-      label: string
-      state: 'running' | 'done' | 'failed'
-      calls: number
-    }
+export type Row = { kind: 'entry'; entry: Entry } | { kind: 'end'; id: string; label: string }
 
 /** `Ns` under a minute, then `Xm Ys`. */
 export function formatWorked(ms: number): string {
@@ -26,51 +14,27 @@ export function formatWorked(ms: number): string {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }
 
-function labelOf(ended: Timeline['worked'][number] | undefined, running: boolean, own: boolean): string {
-  if (!ended) return running ? 'Working' : 'Worked'
+/** What a turn that did not finish says of itself. A turn that completed says nothing. */
+function labelOf(ended: Timeline['worked'][number], own: boolean): string | null {
   const time = ended.durationMs === undefined ? null : formatWorked(ended.durationMs)
-  if (ended.state === 'cancelled' && !own) return time ? `Stopped after ${time}` : 'Stopped'
-  if (ended.state === 'cancelled') return time ? `You stopped after ${time}` : 'You stopped this response'
-  return time ? `Worked for ${time}` : 'Worked'
+  if (ended.state === 'cancelled') {
+    if (own) return time ? `You stopped after ${time}` : 'You stopped this response'
+    return time ? `Stopped after ${time}` : 'Stopped'
+  }
+  if (ended.state === 'failed') return time ? `Failed after ${time}` : 'Failed'
+  return null
 }
 
-/** Folds each turn's calls, thinking and intermediate replies into one row, where the first of them was.
- *  `own` is false for a reader who did not send the turns, so no label says "You". */
-export function workRows(timeline: Pick<Timeline, 'entries' | 'worked' | 'turns' | 'turn'>, own = true): Row[] {
-  const { entries, worked, turns } = timeline
-  const lastAnswer = new Map<number, number>()
-  entries.forEach((one, at) => {
-    if (one.kind === 'message' && one.who === 'agent') lastAnswer.set(one.turn, at)
+/** The entries in the order they came, with one quiet end line after the last entry of a turn that
+ *  was stopped or failed. `own` is false for a reader who did not send the turns, so no label says "You". */
+export function timelineRows(timeline: Pick<Timeline, 'entries' | 'worked'>, own = true): Row[] {
+  const { entries, worked } = timeline
+  const last = new Map<number, number>()
+  entries.forEach((entry, at) => last.set(entry.turn, at))
+  return entries.flatMap((entry, at): Row[] => {
+    const row: Row = { kind: 'entry', entry }
+    const ended = last.get(entry.turn) === at ? worked[entry.turn] : undefined
+    const label = ended ? labelOf(ended, own) : null
+    return label ? [row, { kind: 'end', id: `end:${entry.turn}`, label }] : [row]
   })
-  const rows: Row[] = []
-  const groups = new Map<number, Extract<Row, { kind: 'work' }>>()
-  entries.forEach((entry, at) => {
-    const folds =
-      entry.kind === 'tool' ||
-      (entry.kind === 'message' &&
-        (entry.who === 'thinking' || (entry.who === 'agent' && lastAnswer.get(entry.turn) !== at)))
-    if (!folds) {
-      rows.push({ kind: 'entry', entry })
-      return
-    }
-    let group = groups.get(entry.turn)
-    if (!group) {
-      const ended = worked[entry.turn]
-      const running = !ended && timeline.turn !== 'idle' && entry.turn === turns
-      group = {
-        kind: 'work',
-        id: `work:${entry.turn}`,
-        turn: entry.turn,
-        items: [],
-        label: labelOf(ended, running, own),
-        state: running ? 'running' : ended?.state === 'failed' ? 'failed' : 'done',
-        calls: 0,
-      }
-      groups.set(entry.turn, group)
-      rows.push(group)
-    }
-    group.items.push(entry as Folded)
-    if (entry.kind === 'tool') group.calls += 1
-  })
-  return rows
 }

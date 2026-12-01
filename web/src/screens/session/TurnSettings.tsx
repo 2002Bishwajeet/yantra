@@ -129,7 +129,6 @@ export function TurnSettings(props: TurnSettingsProps) {
   const trigger = (
     <Control
       aria-label={`Turn settings: ${said.join(', ')}`}
-      data-tone={mode === 'full-access' ? 'warning' : undefined}
       disabled={disabled}
     />
   )

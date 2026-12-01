@@ -141,10 +141,10 @@ describe('before the visit', () => {
     const talk = screen.getByRole('region', { name: 'Conversation' })
     expect(within(talk).getByText('Is the core crate green?')).toBeTruthy()
     expect(within(talk).getByText('Yes, 326 tests pass.')).toBeTruthy()
-    // The prompts are the owner's, so no message says "you".
+    // The prompts are the owner's, so the one label says "Owner" and no message says "you".
     expect(within(talk).getByText('Owner')).toBeTruthy()
     expect(within(talk).queryByText('you')).toBeNull()
-    expect(within(talk).getByText('Claude')).toBeTruthy()
+    expect(within(talk).queryByText('Claude')).toBeNull()
     expect(screen.getByRole('status').textContent).toContain('No turn is running')
   })
 
@@ -230,12 +230,12 @@ describe('the timeline is read-only', () => {
       { threadId: 'a', cursor: '7:50:0', type: 'turn.completed', payload: { state: 'cancelled', durationMs: 7000 } },
       { threadId: 'a', type: 'turn.diff.updated', payload: { turn: 1, unifiedDiff: diff, truncated: false } },
     )
-    expect(screen.getByRole('button', { name: /Stopped after 7s/ })).toBeTruthy()
+    expect(screen.getByText('Stopped after 7s')).toBeTruthy()
     expect(screen.queryByText(/You stopped/)).toBeNull()
     expect(screen.getByRole('status').textContent).toContain('The owner stopped the turn')
     // A sudo command offers the owner a terminal, and a guest none.
-    fireEvent.click(screen.getByRole('button', { name: /Stopped after 7s/ }))
-    expect(screen.getByText('sudo systemctl restart yantrad')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /sudo systemctl restart yantrad/ }))
+    expect(screen.getAllByText('sudo systemctl restart yantrad')).toHaveLength(2)
     expect(screen.queryByRole('button', { name: /owner/i })).toBeNull()
 
     const changed = screen.getByRole('article', { name: 'What turn 1 changed' })

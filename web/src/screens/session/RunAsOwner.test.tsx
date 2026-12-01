@@ -5,7 +5,7 @@ import type { Target } from '@/api/socket'
 import { renderInApp } from '@/test/inApp'
 import { RunAsOwner } from './RunAsOwner'
 import type { Tool } from './timeline'
-import { WorkLog } from './WorkLog'
+import { ToolLine } from './ToolLine'
 
 /* Y-702. A sudo command is offered to the owner's own shell. Terminal.test.tsx
    covers the socket; here the terminal records its target and typed text. */
@@ -47,13 +47,9 @@ const tool = (title: string, id = 'a'): Tool => ({
 
 async function draw(title: string, harness: Harness = 'claude', machine = 'pi') {
   await renderInApp(
-    <WorkLog
-      harness={harness}
-      owner={(sudo) => <RunAsOwner machine={machine} sudo={sudo} />}
-      said={() => null}
-      work={{ kind: 'work', id: 'work:1', turn: 1, items: [tool(title)], label: 'Worked', state: 'running', calls: 1 }}
-    />,
+    <ToolLine harness={harness} owner={(sudo) => <RunAsOwner machine={machine} sudo={sudo} />} tool={tool(title)} />,
   )
+  fireEvent.click(screen.getByRole('button', { name: /^Command/ }))
 }
 
 const run = () => screen.queryByRole('button', { name: 'Run in owner terminal' })
@@ -92,13 +88,13 @@ describe('Run in owner terminal', () => {
     })
   })
 
-  it('stays visible when the work log shuts under it', async () => {
+  it('stays visible when the tool line shuts under it', async () => {
     localStorage.setItem('yantra.owner.pi', 'biswa')
     await draw('sudo ls')
     fireEvent.click(run()!)
     const sheet = await screen.findByRole('complementary', { name: 'biswa on pi' })
-    fireEvent.click(screen.getByRole('button', { name: /Worked/ }))
-    expect(document.querySelector('.chat__work-body')!.hasAttribute('hidden')).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: /^Command/ }))
+    expect(document.querySelector('.chat__tool-body')!.hasAttribute('hidden')).toBe(true)
     expect(sheet.closest('[hidden]')).toBeNull()
   })
 

@@ -149,9 +149,44 @@
   gap: 12px;
 }
 
+/* Y-856: a short thread starts under the header, and a message takes the column. Prose has no
+   surface, the owner's words sit in a bubble that fits them, and a tool call is a quiet line. */
 .chat__turns {
-  justify-content: flex-end;
+  justify-content: flex-start;
   flex: 1;
+  gap: 16px;
+  width: min(100%, var(--m3-page-max-reading));
+}
+
+.chat__turns .turn {
+  width: 100%;
+  gap: 4px;
+}
+
+.chat__turns .turn[data-who="agent"] .turn__text {
+  padding: 0;
+  border-radius: 0;
+  background: none;
+}
+
+.chat__turns .turn[data-who="you"] {
+  align-self: flex-end;
+  width: fit-content;
+  max-width: 80%;
+}
+
+.chat__turns .turn[data-who="you"] .turn__text {
+  width: fit-content;
+  margin-inline-start: auto;
+}
+
+.turn__label {
+  align-self: flex-end;
+  padding: 0 6px;
+}
+
+.chat__turns .chat__tool-line + .chat__tool-line {
+  margin-top: -12px;
 }
 
 .turn {
@@ -272,7 +307,7 @@
 }
 
 .chat__markdown pre,
-.chat__tool-output pre {
+.chat__tool-output {
   margin: 0;
   padding: 12px;
   overflow-x: auto;
@@ -298,7 +333,7 @@
 }
 
 .chat__thinking {
-  width: min(100%, var(--m3-turn-max));
+  width: 100%;
   padding: 0 8px;
   color: var(--md-sys-color-on-surface-variant);
   font: var(--md-sys-typescale-body-small);
@@ -309,31 +344,23 @@
   white-space: pre-wrap;
 }
 
-.chat__tool {
-  gap: 6px;
-  width: min(100%, var(--m3-turn-max));
-  padding: var(--m3-row-padding);
-  border-radius: var(--md-sys-shape-corner-large);
+.chat__tool-line {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
-.chat__work {
-  padding: 0;
-  gap: 0;
-  background: var(--md-sys-color-surface-container-low);
-}
-
-.chat__work-toggle {
+.chat__tool-toggle {
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 48px;
-  padding: 8px var(--m3-row-padding);
+  min-height: 40px;
+  padding: 0 8px;
   border: 0;
-  border-radius: inherit;
+  border-radius: var(--md-sys-shape-corner-medium);
   background: none;
-  color: var(--md-sys-color-on-surface);
-  font: var(--md-sys-typescale-label-large);
+  color: var(--md-sys-color-on-surface-variant);
   text-align: start;
   cursor: pointer;
   touch-action: manipulation;
@@ -342,60 +369,64 @@
   -webkit-user-select: none;
 }
 
-.chat__work-toggle:active {
+@media (pointer: coarse) {
+  .chat__tool-toggle {
+    min-height: 44px;
+  }
+}
+
+.chat__tool-toggle:active {
   background: var(--md-sys-color-surface-container-high);
 }
 
-.chat__work-label {
+@media (hover: hover) and (pointer: fine) {
+  .chat__tool-toggle:hover {
+    background: var(--md-sys-color-surface-container-low);
+  }
+}
+
+.chat__tool-kind {
+  flex: none;
+}
+
+.chat__tool-name {
   flex: 1;
   min-width: 0;
-  overflow-wrap: anywhere;
+  font-size: var(--md-sys-typescale-body-small-size);
+  color: var(--md-sys-color-on-surface);
 }
 
-.chat__work-count {
-  color: var(--md-sys-color-on-surface-variant);
-  font: var(--md-sys-typescale-label-medium);
-  white-space: nowrap;
-}
-
-.chat__work-chevron {
+.chat__tool-chevron {
   flex: none;
   transition: transform 150ms ease-out;
 }
 
-.chat__work-toggle[aria-expanded='true'] .chat__work-chevron {
+.chat__tool-toggle[aria-expanded='true'] .chat__tool-chevron {
   transform: rotate(180deg);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat__work-chevron {
+  .chat__tool-chevron {
     transition: none;
   }
 }
 
-.chat__work-body {
+.chat__tool-body {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 4px 12px 10px;
+  gap: 8px;
+  padding: 4px 8px 8px;
 }
 
-.chat__work-body[hidden] {
+.chat__tool-body[hidden] {
   display: none;
 }
 
-.chat__call {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.chat__tool-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+.chat__end {
+  margin: 0;
+  padding: 0 8px;
+  color: var(--md-sys-color-on-surface-variant);
+  font: var(--md-sys-typescale-body-small);
 }
 
 /* A command and a path are the agent's words and can be any length. */
@@ -428,7 +459,7 @@
 
 .chat__diff {
   gap: 8px;
-  width: min(100%, var(--m3-turn-max));
+  width: 100%;
   padding: var(--m3-row-padding);
   border-radius: var(--md-sys-shape-corner-large);
 }

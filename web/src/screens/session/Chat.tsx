@@ -68,8 +68,8 @@ import type { Timeline } from './timeline'
 import { TurnDiff } from './TurnDiff'
 import { TurnSettings } from './TurnSettings'
 import { useChat } from './useChat'
-import { WorkLog } from './WorkLog'
-import { workRows } from './workLog.logic'
+import { ToolLine } from './ToolLine'
+import { timelineRows } from './workLog.logic'
 
 /** What the polite region says: only a change in the turn's state. */
 function status(timeline: Timeline, harness: Harness | null): string {
@@ -233,7 +233,7 @@ export function Chat(props: ChatProps) {
   const dock = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
   const busy = timeline.turn !== 'idle'
-  const rows = useMemo(() => workRows(timeline), [timeline])
+  const rows = useMemo(() => timelineRows(timeline), [timeline])
   const diffs = timeline.entries.filter((entry) => entry.kind === 'diff').length
   const enterSends = useEnterSends()
   const box = useRef<HTMLTextAreaElement>(null)
@@ -478,25 +478,20 @@ export function Chat(props: ChatProps) {
           </EmptyState>
         ) : null}
         {rows.map((row) =>
-          row.kind === 'work' ? (
-            <WorkLog
-              harness={harness}
-              key={row.id}
-              owner={(sudo) => <RunAsOwner machine={machine} sudo={sudo} />}
-              said={(message) => (
-                <Said agent={agent} machine={machine} message={message} worktree={editors.worktree} />
-              )}
-              work={row}
-            />
+          row.kind === 'end' ? (
+            <p className="chat__end" key={row.id}>
+              {row.label}
+            </p>
           ) : row.entry.kind === 'message' ? (
-            <Said
-              agent={agent}
+            <Said key={row.entry.id} machine={machine} message={row.entry} worktree={editors.worktree} />
+          ) : row.entry.kind === 'tool' ? (
+            <ToolLine
+              harness={harness}
               key={row.entry.id}
-              machine={machine}
-              message={row.entry}
-              worktree={editors.worktree}
+              owner={(sudo) => <RunAsOwner machine={machine} sudo={sudo} />}
+              tool={row.entry}
             />
-          ) : row.entry.kind === 'diff' && workspace ? (
+          ) : workspace ? (
             <TurnDiff
               disabled={busy || link !== 'open'}
               diff={row.entry}
