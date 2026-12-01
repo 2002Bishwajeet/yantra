@@ -1516,6 +1516,9 @@ export const chatBranchDiff = {
 } satisfies ChatBranchDiff
 
 export const chatQueue = {
+  "steering": [
+    "use the new name"
+  ],
   "texts": [
     "and the docs"
   ],
@@ -1548,6 +1551,12 @@ export const chatFrames = [
     "mode": "supervised",
     "model": "opus",
     "text": "think it through",
+    "type": "turn"
+  },
+  {
+    "mode": "supervised",
+    "steer": true,
+    "text": "use the new name",
     "type": "turn"
   },
   {

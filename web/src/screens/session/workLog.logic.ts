@@ -35,6 +35,7 @@ function labelOf(ended: Timeline['worked'][number] | undefined, running: boolean
 }
 
 /** Folds each turn's calls, thinking and intermediate replies into one row, where the first of them was.
+ *  A message the person sent into a turn ends the row above it, so what the agent did after it is in a row below it (Y-858).
  *  `own` is false for a reader who did not send the turns, so no label says "You". */
 export function workRows(timeline: Pick<Timeline, 'entries' | 'worked' | 'turns' | 'turn'>, own = true): Row[] {
   const { entries, worked, turns } = timeline
@@ -44,12 +45,20 @@ export function workRows(timeline: Pick<Timeline, 'entries' | 'worked' | 'turns'
   })
   const rows: Row[] = []
   const groups = new Map<number, Extract<Row, { kind: 'work' }>>()
+  const rowsOf = new Map<number, number>()
   entries.forEach((entry, at) => {
     const folds =
       entry.kind === 'tool' ||
       (entry.kind === 'message' &&
         (entry.who === 'thinking' || (entry.who === 'agent' && lastAnswer.get(entry.turn) !== at)))
     if (!folds) {
+      const above = entry.kind === 'message' && entry.inTurn ? groups.get(entry.turn) : undefined
+      if (above) {
+        // The turn's time and its end belong to its last row.
+        above.label = 'Worked'
+        above.state = 'done'
+        groups.delete(entry.turn)
+      }
       rows.push({ kind: 'entry', entry })
       return
     }
@@ -57,9 +66,11 @@ export function workRows(timeline: Pick<Timeline, 'entries' | 'worked' | 'turns'
     if (!group) {
       const ended = worked[entry.turn]
       const running = !ended && timeline.turn !== 'idle' && entry.turn === turns
+      const before = rowsOf.get(entry.turn) ?? 0
+      rowsOf.set(entry.turn, before + 1)
       group = {
         kind: 'work',
-        id: `work:${entry.turn}`,
+        id: before === 0 ? `work:${entry.turn}` : `work:${entry.turn}:${before}`,
         turn: entry.turn,
         items: [],
         label: labelOf(ended, running, own),

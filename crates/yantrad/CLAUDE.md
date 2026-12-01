@@ -932,7 +932,7 @@ a keeper on its machine ([`keep.rs`](../yantra-core/src/keep.rs)): the tmux sess
   revert, and the timeline draws one card for each turn.
 - **One turn at a time in a thread, across every tab and every restart.** A second `turn` while
   one runs is queued (Y-561), and every socket of the thread gets
-  `{"type":"queue","threadId","texts"}`, the list as it is now. A tab that attaches gets it too,
+  `{"type":"queue","threadId","texts","steering"}`, the lists as they are now. A tab that attaches gets it too,
   an empty list included, so a tab that was away while the queue drained clears it. A turn holds
   the thread from its start until its checkpoint is kept. When the turn ends, the queue goes as
   one prompt, the texts joined with a blank line, in the last one's mode, model, effort and context length, before any room prompt.
@@ -942,6 +942,23 @@ a keeper on its machine ([`keep.rs`](../yantra-core/src/keep.rs)): the tmux sess
   turn. A turn that loses a start race is queued behind the winner; it tries again for up to
   60 s and only then is `busy`. A keeper that already runs on the machine is adopted, not
   started again.
+- **A `turn` with `steer: true` goes into the running Claude turn** (Y-858). It joins that turn,
+  so one turn still runs at a time. The socket hands it to the keeper's task, which writes it to
+  `claude` as a user line with a `uuid`. Claude reads it at its next tool result and writes it
+  back there. That copy is the `content.delta` the browser draws: `user_text`, item
+  `user:<run>:s:<uuid>`, with a cursor. Until the copy comes, the text is in the `queue` frame's
+  `steering`. The message is queued, as a `turn` without `steer` is, when any of these holds:
+  - The thread is an ACP harness's.
+  - No turn is open, or the turn keeps its checkpoint, the keeper closes or a revert runs.
+  - This `claude` has written no line back, as one started before Y-858 has not.
+  - The message asks for a mode, plan, model, effort or context length the turn does not run with.
+
+  A turn that ends first leaves the line to Claude, which opens the next turn for it. That turn
+  is handled as a wake turn is. While a line is in flight, the thread starts no other turn and no
+  revert, the queue waits, and the keeper does not close for idle or for half its cap. `cancel`
+  sends `cancel_async_message` for each line in flight, before the interrupt. A keeper that ends
+  gives its lines in flight to the next keeper, before the queue. A room's prompt and
+  `chat::steer_task` never steer.
 - **One task reads a keeper.** A task claims the thread before it starts or adopts a keeper. The
   claim goes however the task ends, and a keeper started under a claim that no task took is
   killed. A tab that attaches during a start waits for it. A keeper that a failed start left is
@@ -989,7 +1006,7 @@ a keeper on its machine ([`keep.rs`](../yantra-core/src/keep.rs)): the tmux sess
 The rules from before the keeper still hold:
 
 - **The text frames are JSON both ways.** The browser sends `turn`, `answer`, `cancel`,
-  `stopTask`, `stopAll`, `revert`, `diff` and `ping`; the daemon answers a `ping` with `{"type":"pong"}`, sends protocol pings itself and
+  `stopTask`, `stopAll`, `revert`, `diff` and `ping`, and a `turn` may carry `steer`; the daemon answers a `ping` with `{"type":"pong"}`, sends protocol pings itself and
   ends a chat socket after two misses (Y-668). The daemon sends `ThreadEvent`s, `queue` and one `{"type":"error","kind","said"}`, whose kinds are
   `unknownThread`, `busy`, `badFrame`, `unreachable`, `notLoggedIn`, `checkpoint`, `diff` and `stopTask`. `notLoggedIn`
   adds `harness`, `machine`, the `command` to run there and, when `ssh -G` names it, the `account`

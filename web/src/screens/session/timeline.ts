@@ -19,6 +19,8 @@ export type Message = {
   text: string
   /** The count of `turn.started` folded when the message began; a work log groups by it. */
   turn: number
+  /** The person sent it into the turn that ran (Y-858), so the turn's work log splits at it. */
+  inTurn?: true
 }
 
 export type Tool = {
@@ -71,6 +73,8 @@ export type Timeline = {
   ended: TurnCompleted | null
   /** What the person sent while a turn ran, which the daemon sends when it ends (Y-561). */
   queued: string[]
+  /** What the person sent into the running turn, which Claude has not read yet (Y-858). */
+  steering: string[]
   /** The tasks the agent runs past its turn, as the agent last listed them (ADR-0041). */
   background: BackgroundTask[]
 }
@@ -88,6 +92,7 @@ export const empty: Timeline = {
   worked: {},
   ended: null,
   queued: [],
+  steering: [],
   background: [],
 }
 
@@ -99,8 +104,8 @@ export type Action =
   | { type: 'refused' }
   /** A reopened socket replays the thread from the start. */
   | { type: 'reset' }
-  /** The daemon's list of queued turns, as it is now. */
-  | { type: 'queue'; texts: string[] }
+  /** The daemon's lists of queued turns and of texts on their way into the turn, as they are now. */
+  | { type: 'queue'; texts: string[]; steering: string[] }
 
 const WHO = { user_text: 'you', assistant_text: 'agent', reasoning_text: 'thinking' } as const
 
@@ -116,7 +121,7 @@ export function reduce(timeline: Timeline, action: Action): Timeline {
     case 'reset':
       return { ...empty, thread: timeline.thread, harness: timeline.harness }
     case 'queue':
-      return { ...timeline, queued: action.texts }
+      return { ...timeline, queued: action.texts, steering: action.steering }
     case 'event':
       return fold(timeline, action.event)
   }
@@ -148,7 +153,9 @@ function fold(timeline: Timeline, event: ThreadEvent): Timeline {
       return { ...timeline, usage: { used: event.payload.usedTokens, max: event.payload.maxTokens } }
     case 'content.delta': {
       const { streamKind, delta, itemId } = event.payload
-      return { ...timeline, entries: said(timeline.entries, WHO[streamKind], delta, itemId, timeline.turns) }
+      // A prompt comes before its turn starts. A message that comes while a turn runs went into it.
+      const inTurn = streamKind === 'user_text' && (timeline.turn === 'running' || timeline.turn === 'stopping')
+      return { ...timeline, entries: said(timeline.entries, WHO[streamKind], delta, itemId, timeline.turns, inTurn) }
     }
     case 'item.started':
     case 'item.updated':
@@ -201,7 +208,14 @@ function fold(timeline: Timeline, event: ThreadEvent): Timeline {
 
 /** A delta joins the message it names, or the last message when it names
  *  none and the same voice is still speaking. */
-function said(entries: Entry[], who: Message['who'], delta: string, itemId: string | undefined, turn: number): Entry[] {
+function said(
+  entries: Entry[],
+  who: Message['who'],
+  delta: string,
+  itemId: string | undefined,
+  turn: number,
+  inTurn: boolean,
+): Entry[] {
   const last = entries[entries.length - 1]
   const at =
     itemId === undefined
@@ -210,7 +224,8 @@ function said(entries: Entry[], who: Message['who'], delta: string, itemId: stri
         : -1
       : entries.findIndex((one) => one.kind === 'message' && one.id === itemId)
   if (at === -1) {
-    return [...entries, { kind: 'message', id: itemId ?? `said:${entries.length}`, who, text: delta, turn }]
+    const message: Message = { kind: 'message', id: itemId ?? `said:${entries.length}`, who, text: delta, turn }
+    return [...entries, inTurn ? { ...message, inTurn } : message]
   }
   // The daemon makes a prompt (`user:<run>…`) whole and without a cursor, so
   // a reopen may send it again (ADR-0035 decision 8); a second copy repeats it.

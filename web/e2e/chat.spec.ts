@@ -54,6 +54,51 @@ test.describe('the chat, across views, tabs and reloads', () => {
     await expect(page.getByRole('status')).toHaveText('Claude finished.')
   })
 
+  test('a message sent during a turn goes into it, and is drawn where Claude read it (Y-858)', async ({ page }) => {
+    await turn(page)
+    await composer(page).fill('use the new name')
+    // Stop, Queue and Send each keep a 48 px target, left to right, so Send stays at the edge.
+    const edges: number[] = []
+    for (const name of ['Stop Claude', 'Queue', 'Send']) {
+      const box = await page.getByRole('button', { name, exact: true }).boundingBox()
+      expect(box?.width ?? 0).toBeGreaterThanOrEqual(48)
+      expect(box?.height ?? 0).toBeGreaterThanOrEqual(48)
+      edges.push(box?.x ?? 0)
+    }
+    expect(edges).toEqual([...edges].sort((a, b) => a - b))
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+
+    const sent = page.getByRole('region', { name: 'Sent messages' })
+    await expect(sent).toContainText('Sent, Claude reads it at its next step')
+    await expect(sent).toContainText('use the new name')
+    await expect(composer(page)).toHaveValue('')
+    await expect(page.getByRole('button', { name: 'Stop Claude' })).toBeVisible()
+    await axe(page)
+
+    await page.getByRole('button', { name: 'Approve', exact: true }).click()
+    await expect(page.getByRole('status')).toHaveText('Claude finished.')
+    await expect(sent).toBeHidden()
+    // The message is below the call whose result Claude read it at.
+    const turns = page.getByRole('region', { name: 'Conversation' })
+    const message = turns.getByText('use the new name', { exact: true })
+    await expect(message).toBeVisible()
+    const call = await turns.locator('.chat__work').last().boundingBox()
+    const drawn = await message.boundingBox()
+    expect(drawn?.y ?? 0).toBeGreaterThan(call?.y ?? Infinity)
+  })
+
+  test('Stop brings a message that Claude has not read back to the field (Y-858)', async ({ page }) => {
+    await turn(page)
+    await composer(page).fill('use the new name')
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect(page.getByRole('region', { name: 'Sent messages' })).toBeVisible()
+    await page.getByRole('button', { name: 'Stop Claude' }).click()
+    await expect(page.getByRole('status')).toHaveText('Claude stopped.')
+    await expect(page.getByRole('region', { name: 'Sent messages' })).toBeHidden()
+    await expect(composer(page)).toHaveValue('use the new name')
+    await expect(page.getByRole('region', { name: 'Conversation' }).getByText('use the new name', { exact: true })).toHaveCount(0)
+  })
+
   test('a second tab cannot revert during a turn', async ({ page }) => {
     await turn(page)
     await page.getByRole('button', { name: 'Approve', exact: true }).click()

@@ -1629,7 +1629,11 @@ describe('the composer', () => {
     expect(screen.getByRole('button', { name: 'Send' }).hasAttribute('aria-describedby')).toBe(false)
 
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
-    await settled(() => expect(reasonOf('Stop Claude')).toBe('Claude is answering. A message you queue is sent when it ends.'))
+    await settled(() =>
+      expect(reasonOf('Stop Claude')).toBe(
+        'Claude is answering. Send puts your message into this turn. Queue holds it until the turn ends.',
+      ),
+    )
   })
 
   it('queues a message while a turn runs, with Stop and Queue together, and lists what waits', async () => {
@@ -1652,15 +1656,108 @@ describe('the composer', () => {
     // The running turn keeps its state: a queued send is no new turn.
     expect(screen.getByRole('button', { name: 'Stop Claude' })).toBeTruthy()
 
-    say(chatQueue)
+    say({ ...chatQueue, steering: [] })
     const queued = await settled(() => screen.getByRole('region', { name: 'Queued messages' }))
     expect(within(queued).getByText('Queued, sends when Claude ends')).toBeTruthy()
     expect(within(queued).getByText('and the docs')).toBeTruthy()
     expect(screen.getByRole('status').textContent).toBe('Claude is answering. 1 message is queued.')
 
-    say({ ...chatQueue, texts: [] })
+    say({ ...chatQueue, texts: [], steering: [] })
     await settled(() => expect(screen.queryByRole('region', { name: 'Queued messages' })).toBeNull())
     expect(screen.getByRole('status').textContent).toBe('Claude is answering.')
+  })
+
+  it('sends a message into a running Claude turn, and draws it where Claude read it (Y-858)', async () => {
+    await open()
+    type('run the tests')
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    say(started())
+    say(of('turn.started'))
+    await settled(() => screen.getByRole('button', { name: 'Stop Claude' }))
+    expect(screen.queryByRole('button', { name: 'Send' })).toBeNull()
+
+    // Send is the default, so Enter and the arrow steer. Queue is the second choice.
+    type('use the new name')
+    expect(screen.getByRole('button', { name: 'Send' }).getAttribute('type')).toBe('submit')
+    expect(screen.getByRole('button', { name: 'Queue' }).getAttribute('type')).toBe('button')
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await settled(() => expect(frames()).toHaveLength(2))
+    expect(frames()[1]).toEqual({ type: 'turn', text: 'use the new name', mode: 'supervised', steer: true })
+    expect(screen.getByLabelText<HTMLTextAreaElement>('Message Claude in yantra-web').value).toBe('')
+
+    say({ ...chatQueue, texts: [] })
+    const sent = await settled(() => screen.getByRole('region', { name: 'Sent messages' }))
+    expect(within(sent).getByText('Sent, Claude reads it at its next step')).toBeTruthy()
+    expect(within(sent).getByText('use the new name')).toBeTruthy()
+    expect(screen.getByRole('status').textContent).toBe('Claude is answering. 1 message is on the way to it.')
+    expect(screen.queryByRole('region', { name: 'Queued messages' })).toBeNull()
+
+    // Claude reads it after its first call: the message is between the calls before it and after it.
+    const call = (itemId: string) => ({ ...of('item.started'), payload: { itemId, itemType: 'command_execution', status: 'inProgress', title: itemId } })
+    say(call('before'))
+    say({ threadId: '1a2b3c4d', cursor: 'R:9:0', type: 'content.delta', payload: { streamKind: 'user_text', delta: 'use the new name', itemId: 'user:R:s:u1' } })
+    say({ ...chatQueue, texts: [], steering: [] })
+    say(call('after'))
+    await settled(() => expect(screen.queryByRole('region', { name: 'Sent messages' })).toBeNull())
+    const turns = screen.getByRole('region', { name: 'Conversation' })
+    await settled(() => expect(turns.querySelectorAll('.chat__work')).toHaveLength(2))
+    const [above, below] = turns.querySelectorAll('.chat__work')
+    const message = within(turns).getByText('use the new name')
+    expect(above!.compareDocumentPosition(message) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(message.compareDocumentPosition(below!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(within(above as HTMLElement).getByText('Worked')).toBeTruthy()
+    expect(within(below as HTMLElement).getByText('Working')).toBeTruthy()
+    expect(screen.getByRole('status').textContent).toBe('Claude is answering.')
+  })
+
+  it('queues from the Queue button during a Claude turn, and sends a command as a turn of its own (Y-858)', async () => {
+    await open()
+    type('run the tests')
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    say(started())
+    say(of('turn.started'))
+    await settled(() => screen.getByRole('button', { name: 'Stop Claude' }))
+    type('and the docs')
+    fireEvent.click(screen.getByRole('button', { name: 'Queue' }))
+    await settled(() => expect(frames()).toHaveLength(2))
+    expect(frames()[1]).toEqual({ type: 'turn', text: 'and the docs', mode: 'supervised' })
+    expect(screen.getByLabelText<HTMLTextAreaElement>('Message Claude in yantra-web').value).toBe('')
+  })
+
+  it('offers an ACP turn Queue only, since only Claude takes a message as it runs (Y-858)', async () => {
+    await open()
+    say(started('opencode'))
+    await settled(() => screen.getByLabelText('Message opencode in yantra-web'))
+    fireEvent.change(screen.getByLabelText('Message opencode in yantra-web'), { target: { value: 'list the files' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    say(of('turn.started'))
+    await settled(() => screen.getByRole('button', { name: 'Stop opencode' }))
+    fireEvent.change(screen.getByLabelText('Message opencode in yantra-web'), { target: { value: 'and the docs' } })
+    expect(screen.queryByRole('button', { name: 'Send' })).toBeNull()
+    const queue = screen.getByRole('button', { name: 'Queue' })
+    expect(queue.getAttribute('type')).toBe('submit')
+    fireEvent.click(queue)
+    await settled(() => expect(frames()).toHaveLength(2))
+    expect(frames()[1]).toEqual({ type: 'turn', text: 'and the docs', mode: 'supervised' })
+  })
+
+  it('keeps Stop while a message is on its way with no turn, and Stop brings it back with the queue (Y-858)', async () => {
+    await open()
+    type('run the tests')
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    say(started())
+    say(of('turn.started'))
+    say({ ...chatQueue, texts: ['two'], steering: ['one'] })
+    await settled(() => screen.getByRole('region', { name: 'Sent messages' }))
+    // The turn ended before Claude read it, and Claude opens the next turn for it.
+    say({ threadId: '1a2b3c4d', type: 'turn.completed', payload: { state: 'completed' } })
+    await settled(() => expect(screen.getByRole('status').textContent).toBe('Claude is answering. 1 message is on the way to it.'))
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Claude' }))
+    await settled(() => expect(frames()).toContainEqual({ type: 'cancel' }))
+    expect(screen.getByLabelText<HTMLTextAreaElement>('Message Claude in yantra-web').value).toBe('one\n\ntwo')
+    say({ ...chatQueue, texts: [], steering: [] })
+    await settled(() => expect(screen.queryByRole('button', { name: 'Stop Claude' })).toBeNull())
+    expect(screen.queryByRole('region', { name: 'Sent messages' })).toBeNull()
   })
 
   it('puts the queued text back in an empty field when Stop drops the queue', async () => {
@@ -1668,12 +1765,12 @@ describe('the composer', () => {
     type('run the tests')
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     say(of('turn.started'))
-    say({ ...chatQueue, texts: ['one', 'two'] })
+    say({ ...chatQueue, texts: ['one', 'two'], steering: [] })
     await settled(() => screen.getByRole('region', { name: 'Queued messages' }))
     fireEvent.click(screen.getByRole('button', { name: 'Stop Claude' }))
     await settled(() => expect(frames()).toContainEqual({ type: 'cancel' }))
     expect(screen.getByLabelText<HTMLTextAreaElement>('Message Claude in yantra-web').value).toBe('one\n\ntwo')
-    say({ ...chatQueue, texts: [] })
+    say({ ...chatQueue, texts: [], steering: [] })
     await settled(() => expect(screen.queryByRole('region', { name: 'Queued messages' })).toBeNull())
   })
 

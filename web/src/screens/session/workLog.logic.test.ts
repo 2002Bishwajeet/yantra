@@ -83,6 +83,24 @@ describe('workRows', () => {
     })
   })
 
+  it('ends a row at a message sent into the turn, and puts what follows in a row below it (Y-858)', () => {
+    const sent: Entry = { kind: 'message', id: 'sent', who: 'you', text: 'sent', turn: 1, inTurn: true }
+    const entries = [say('q', 'you', 0), tool('a', 1), sent, tool('b', 1), tool('c', 1), say('end', 'agent', 1), say('q2', 'you', 1)]
+    const rows = workRows(view(entries, { 1: { state: 'completed', durationMs: 4000 } }))
+    expect(rows.map((one) => (one.kind === 'entry' ? one.entry.id : one.id))).toEqual(['q', 'work:1', 'sent', 'work:1:1', 'end', 'q2'])
+    // The turn's time is on its last row, and the next prompt ends no row.
+    expect(rows.filter((one) => one.kind === 'work')).toMatchObject([
+      { label: 'Worked', state: 'done', calls: 1 },
+      { label: 'Worked for 4s', state: 'done', calls: 2 },
+    ])
+
+    const running = workRows(view(entries.slice(0, 4), {}, 1, 'running'))
+    expect(running.filter((one) => one.kind === 'work')).toMatchObject([
+      { label: 'Worked', state: 'done' },
+      { label: 'Working', state: 'running' },
+    ])
+  })
+
   it('says Working for the turn that runs, and Worked for an earlier one', () => {
     const entries = [tool('a', 1), say('r1', 'agent', 1), tool('b', 2)]
     const rows = workRows(view(entries, { 1: { state: 'completed', durationMs: 1000 } }, 2, 'running'))

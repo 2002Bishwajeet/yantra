@@ -285,6 +285,19 @@ describe('the chat socket', () => {
     )
   })
 
+  it('sends steer only when the text is to go into the running turn (Y-858)', async () => {
+    const { socket, opened } = connect()
+    await settled(() => expect(opened).toHaveBeenCalled())
+    socket.send('use the new name', undefined, 'supervised', 'build', null, null, null, true)
+    socket.send('and the docs', undefined, 'supervised', 'build', null, null, null, false)
+    await settled(() => expect(server.heard).toHaveLength(2))
+    expect(server.heard.map((frame) => ('text' in frame ? JSON.parse(frame.text) : frame))).toEqual([
+      chatFrames[3],
+      { type: 'turn', text: 'and the docs', mode: 'supervised' },
+    ])
+    expect(chatFrames[3]).toMatchObject({ steer: true })
+  })
+
   it("sends Claude's model, effort and context length only when they are picked", async () => {
     const { socket, opened } = connect()
     await settled(() => expect(opened).toHaveBeenCalled())
@@ -641,6 +654,8 @@ describe('the branch diff', () => {
     expect(bad({ threadId: 7 })).toBeNull()
     expect(bad({ texts: 'and the docs' })).toBeNull()
     expect(bad({ texts: [3] })).toBeNull()
+    expect(bad({ steering: undefined })).toBeNull()
+    expect(bad({ steering: [3] })).toBeNull()
     const { queues, errors, opened } = connect()
     await settled(() => expect(opened).toHaveBeenCalled())
     server.say(JSON.stringify({ ...chatQueue, texts: null }))

@@ -39,6 +39,7 @@ import { Button } from '@/m3/button/Button'
 import { Copyable } from '@/m3/copyable/Copyable'
 import { ErrorSurface } from '@/m3/error-surface/ErrorSurface'
 import { EmptyState } from '@/m3/empty-state/EmptyState'
+import { Mark } from '@/m3/mark/Mark'
 import { BackgroundWork } from './BackgroundWork'
 import { appendToDraft } from './diff/comment'
 import { branchData, type DiffState } from './diff/data'
@@ -76,6 +77,10 @@ function status(timeline: Timeline, harness: Harness | null): string {
   const agent = harness ? LABEL[harness] : 'The agent'
   if (timeline.requests.length > 0) return `${agent} is waiting for your answer.`
   if (timeline.turn === 'stopping') return `Stopping ${agent}…`
+  if (timeline.steering.length > 0) {
+    const n = timeline.steering.length
+    return `${agent} is answering. ${n} ${n === 1 ? 'message is' : 'messages are'} on the way to it.`
+  }
   if (timeline.turn !== 'idle' && timeline.queued.length > 0) {
     const n = timeline.queued.length
     return `${agent} is answering. ${n} ${n === 1 ? 'message is' : 'messages are'} queued.`
@@ -232,7 +237,8 @@ export function Chat(props: ChatProps) {
   const end = useRef<HTMLDivElement>(null)
   const dock = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
-  const busy = timeline.turn !== 'idle'
+  // Claude opens the next turn for a message that is on its way, so the thread is not free.
+  const busy = timeline.turn !== 'idle' || timeline.steering.length > 0
   const rows = useMemo(() => workRows(timeline), [timeline])
   const diffs = timeline.entries.filter((entry) => entry.kind === 'diff').length
   const enterSends = useEnterSends()
@@ -298,12 +304,23 @@ export function Chat(props: ChatProps) {
       .join('\n')
   const text = compose(draft)
 
-  const sendWords = (words: string) => {
+  // Y-858: a Claude turn takes a message as it runs. `steer` false holds it for the turn's end.
+  const sendWords = (words: string, steer = true) => {
     const out = compose(words)
     if (out === '' || uploading) return
     const claude = harness === 'claude'
     const length = lengths.some((one) => one.length === context) ? context : null
-    if (chat.send(out, locked ? undefined : picked, mode, planning, claude ? model : null, claude ? effort : null, length)) {
+    const sent = chat.send(
+      out,
+      locked ? undefined : picked,
+      mode,
+      planning,
+      claude ? model : null,
+      claude ? effort : null,
+      length,
+      steer && claude && busy,
+    )
+    if (sent) {
       lastSent.current = words.trim()
       recalled.current = null
       setDraft('')
@@ -339,8 +356,9 @@ export function Chat(props: ChatProps) {
   const pick = (item: MentionItem) => {
     if (!trigger) return
     // A command with no argument is sent as it is picked; one with an argument waits for it.
+    // A command is a turn of its own, so it never goes into the one that runs.
     if (trigger.kind === 'command' && !item.hint) {
-      sendWords(`${item.id}${draft.slice(trigger.end)}`)
+      sendWords(`${item.id}${draft.slice(trigger.end)}`, false)
       return
     }
     const next = insertMention(draft, trigger, item.id)
@@ -381,7 +399,10 @@ export function Chat(props: ChatProps) {
     setCaret(to)
   }, [draft])
 
-  const answering = `${agent} is answering. A message you queue is sent when it ends.`
+  const answering =
+    harness === 'claude'
+      ? `${agent} is answering. Send puts your message into this turn. Queue holds it until the turn ends.`
+      : `${agent} is answering. A message you queue is sent when it ends.`
   const cannotSend =
     readOnly ??
     (link !== 'open'
@@ -392,9 +413,10 @@ export function Chat(props: ChatProps) {
           ? 'Type a message to send it.'
           : null)
 
-  // Stop drops the queue too, so its text comes back to an empty field.
+  // Stop unsends what Claude has not read and drops the queue, so their text comes back to an empty field.
   const stop = () => {
-    if (timeline.queued.length > 0) setDraft((now) => now || timeline.queued.join('\n\n'))
+    const back = [...timeline.steering, ...timeline.queued]
+    if (back.length > 0) setDraft((now) => now || back.join('\n\n'))
     chat.stop()
   }
 
@@ -537,6 +559,19 @@ export function Chat(props: ChatProps) {
           onStopAll={chat.stopAll}
           tasks={timeline.background}
         />
+        {timeline.steering.length > 0 ? (
+          <section aria-label="Sent messages" className="chat__queued chat__steering">
+            <p className="chat__queued-title">
+              <Mark size="small" state="running" />
+              Sent, {agent} reads {timeline.steering.length === 1 ? 'it' : 'them'} at its next step
+            </p>
+            <ul>
+              {timeline.steering.map((sent, n) => (
+                <li key={`${n}:${sent}`}>{sent}</li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
         {timeline.queued.length > 0 ? (
           <section aria-label="Queued messages" className="chat__queued">
             <p className="chat__queued-title">Queued, sends when {agent} ends</p>
@@ -648,7 +683,14 @@ export function Chat(props: ChatProps) {
                   reason={cannotSend}
                   running={
                     busy
-                      ? { agent, stopping: timeline.turn === 'stopping', onStop: stop, reason: answering, queues: true }
+                      ? {
+                          agent,
+                          stopping: timeline.turn === 'stopping',
+                          onStop: stop,
+                          reason: answering,
+                          queues: true,
+                          onQueue: harness === 'claude' ? () => sendWords(draft, false) : undefined,
+                        }
                       : null
                   }
                 />

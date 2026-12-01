@@ -139,6 +139,33 @@ describe('the primary action', () => {
     expect(screen.getByRole('button', { name: 'Stop Claude' })).toBeTruthy()
   })
 
+  it('puts Send and Queue beside the Stop when the turn takes a message, and only Send submits (Y-858)', () => {
+    const onSubmit = vi.fn((event: { preventDefault: () => void }) => event.preventDefault())
+    const onQueue = vi.fn()
+    const running = { agent: 'Claude', stopping: false, onStop: () => {}, reason: 'Claude is answering.', queues: true, onQueue }
+    const { rerender } = render(
+      <Composer.Root empty={false} onSubmit={onSubmit}>
+        <Composer.Footer actions={<PrimaryAction label="Send" reason={null} running={running} />} />
+      </Composer.Root>,
+    )
+    const names = () => screen.getAllByRole('button').map((one) => one.getAttribute('aria-label'))
+    // Send keeps the right edge, where it is when no turn runs.
+    expect(names()).toEqual(['Stop Claude', 'Queue', 'Send'])
+    fireEvent.click(screen.getByRole('button', { name: 'Queue' }))
+    expect(onQueue).toHaveBeenCalledTimes(1)
+    expect(onSubmit).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    const send = screen.getByRole('button', { name: 'Send' })
+    expect(document.getElementById(send.getAttribute('aria-describedby')!)?.textContent).toBe('Claude is answering.')
+    rerender(
+      <Composer.Root empty onSubmit={onSubmit}>
+        <Composer.Footer actions={<PrimaryAction label="Send" reason="Type a message to send it." running={running} />} />
+      </Composer.Root>,
+    )
+    expect(names()).toEqual(['Stop Claude'])
+  })
+
   it('holds the Stop while it stops, with a spinner, and keeps the focus on it', () => {
     const onStop = vi.fn()
     render(<Harness action={{ running: { agent: 'Claude', stopping: true, onStop, reason: 'Claude is answering.' } }} />)

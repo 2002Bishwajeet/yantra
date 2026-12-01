@@ -1392,10 +1392,13 @@ function converse(state, request, socket, head, name, thread, after, home = fals
           say({ ...contract.chatCheckpoints[0], payload: { ...contract.chatCheckpoints[0].payload, turn: keeper.sent } })
         }
       })
+    // chat.rs's `QueueFrame` (Y-858): the fixture queues nothing, so only `steering` fills.
+    const queue = () => say({ type: 'queue', threadId: THREAD, texts: [], steering: keeper.steering ?? [] })
     const release = () => {
       if (keeper.held) running.delete(THREAD)
       keeper.held = null
       keeper.log = []
+      keeper.steering = []
     }
     ws.on('message', (data, binary) => {
       // An image (Y-424): yantrad's reply, under the name its counter gives.
@@ -1410,6 +1413,11 @@ function converse(state, request, socket, head, name, thread, after, home = fals
       if (frame?.type === 'ping') {
         say({ type: 'pong' })
       } else if (frame?.type === 'turn' && typeof frame.text === 'string') {
+        // chat.rs `steer_a_message_goes_into_the_running_turn_and_is_drawn_where_claude_read_it`.
+        if (keeper.held && frame.steer) {
+          ;(keeper.steering ??= []).push(frame.text)
+          return queue()
+        }
         if (keeper.held) return fail('busy', 'a turn is running; stop it or wait for it to end')
         if (running.has(THREAD)) return fail('busy', elsewhere)
         if (!known) {
@@ -1440,13 +1448,23 @@ function converse(state, request, socket, head, name, thread, after, home = fals
       } else if (frame?.type === 'answer' && keeper.held) {
         const [resolved, ...rest] = keeper.held
         emit({ ...resolved, payload: { ...resolved.payload, decision: frame.decision } })
-        play(rest)
+        // Claude reads a steered message at the tool's result, and its copy is drawn there.
+        const read = rest.findIndex((one) => one.type === 'item.completed') + 1
+        play(rest.slice(0, read))
+        const steered = keeper.steering ?? []
+        keeper.steering = []
+        steered.forEach((text, index) => emit(delta('user_text', text, `user:${keeper.sent}:s:${index}`)))
+        if (steered.length > 0) queue()
+        play(rest.slice(read))
         release()
       } else if (frame?.type === 'cancel') {
         if (!keeper.held) return
         say({ threadId: THREAD, type: 'request.resolved', payload: { requestId: 'r1', requestType: 'exec_command_approval', decision: 'cancel' } })
         say({ threadId: THREAD, type: 'turn.completed', payload: { state: 'cancelled', stopReason: 'cancelled' } })
+        // chat.rs `steer_cancel_unsends_it_and_no_turn_starts`.
+        const unsent = (keeper.steering ?? []).length > 0
         release()
+        if (unsent) queue()
       } else if (frame?.type === 'stopTask' && typeof frame.taskId === 'string') {
         const tasks = keeper.tasks ?? []
         if (!tasks.some((one) => one.taskId === frame.taskId)) {
@@ -1493,7 +1511,7 @@ function watch(state, request, socket, head) {
     HISTORY.forEach((one, index) => say(delta(one, `history:${index}`)))
     say(delta(['user_text', 'Run the core tests'], 'user:G1:1'))
     turn.slice(0, asked).forEach((one, index) => say({ ...one, threadId: THREAD, cursor: `G1:${index + 1}:0` }))
-    say({ type: 'queue', threadId: THREAD, texts: [] })
+    say({ type: 'queue', threadId: THREAD, texts: [], steering: [] })
     ws.on('message', (data, binary) => {
       if (!binary && data.toString() === '{"type":"ping"}') say({ type: 'pong' })
     })
