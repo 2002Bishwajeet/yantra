@@ -170,7 +170,7 @@ test('a guest link is on the next read of its thread, and End takes it away', as
   const { id, url } = await made.json()
   expect(url).toContain('/join/')
   const after = await (await request.get(`${thread}/guests`, under('guests'))).json()
-  expect(after.at(-1)).toEqual({ id, opened: false, since: 0, left: 1800 })
+  expect(after.at(-1)).toEqual({ id, opened: false, label: null, driving: false, since: 0, left: 1800 })
 
   expect((await request.delete(`${api}/guests/${id}`, under('guests'))).status()).toBe(204)
   expect((await request.delete(`${api}/guests/${id}`, under('guests'))).status()).toBe(404)
