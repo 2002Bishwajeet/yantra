@@ -1042,7 +1042,7 @@ fn device_name(name: &str) -> Result<String, Error> {
 }
 
 /// SHA-256 in hex.
-fn hash(token: &str) -> String {
+pub(crate) fn hash(token: &str) -> String {
     Sha256::digest(token.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -1092,7 +1092,7 @@ fn code() -> String {
     code
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
@@ -1898,6 +1898,16 @@ pub(crate) mod tests {
         let session = Passkeys::open(file).session(&token).expect("it loads");
 
         assert!(!session.read_only);
+    }
+
+    /// An account of this machine that is not the daemon's and is in no
+    /// `yantra` group, for a test that needs a real peer uid.
+    pub(crate) fn nobody() -> (String, u32) {
+        let user = nix::unistd::User::from_name("nobody")
+            .ok()
+            .flatten()
+            .expect("this machine has the account nobody");
+        (user.name, user.uid.as_raw())
     }
 
     pub(crate) fn terms(account: &str, workspaces: &[&str]) -> Terms {

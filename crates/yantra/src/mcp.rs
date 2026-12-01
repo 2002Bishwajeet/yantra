@@ -233,13 +233,11 @@ fn lent_call(
     name: &str,
     arguments: &Value,
 ) -> Result<Result<String, String>, String> {
-    let thread = || -> Result<String, String> {
-        let id = arguments
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
-            .ok_or_else(|| format!("{name} needs the id start_task returned"))?;
-        Ok(format!("/api/delegated/threads/{id}"))
+    let thread = || {
+        Ok::<_, String>(format!(
+            "/api/delegated/threads/{}",
+            id_of(name, arguments)?
+        ))
     };
     let text = |key: &str| -> Result<&Value, String> {
         arguments
@@ -269,6 +267,15 @@ fn lent_call(
             "a delegation has no tool `{name}`: it starts, steers, stops and reads its own Chat threads"
         )),
     })
+}
+
+/// The `id` a tool call names. It goes into a path, so it is letters and digits.
+fn id_of<'a>(name: &str, arguments: &'a Value) -> Result<&'a str, String> {
+    arguments
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
+        .ok_or_else(|| format!("{name} needs the id start_task returned"))
 }
 
 /// `?timeoutMs=` for a wait, or nothing.
@@ -304,13 +311,7 @@ fn call(daemon: &Daemon, params: &Value) -> Result<Value, String> {
             |text| json!({"content": [{"type": "text", "text": text}], "isError": true}),
         ));
     }
-    let task = || -> Result<&str, String> {
-        arguments
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
-            .ok_or_else(|| format!("{name} needs the id start_task returned"))
-    };
+    let task = || id_of(name, arguments);
     let said = match name {
         "start_task" => {
             let field = |key: &str| -> Result<Value, String> {

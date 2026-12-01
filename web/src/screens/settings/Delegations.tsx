@@ -22,7 +22,7 @@ import { Lead } from '@/m3/lead/Lead'
 import { ListItem } from '@/m3/list/List'
 import { Segment, Segmented } from '@/m3/segmented/Segmented'
 import { Skeleton } from '@/m3/skeleton/Skeleton'
-import { Mono, Num, Text } from '@/m3/text/Text'
+import { Num, Text } from '@/m3/text/Text'
 import { TextField } from '@/m3/text-field/TextField'
 import { day } from '@/lib/time'
 import { Group } from './Group'
@@ -41,11 +41,7 @@ function Refused(props: { refusal: DelegationRefusal }) {
   const { refusal } = props
   return (
     <ListItem
-      headline={
-        <>
-          Refused <Mono>{refusal.action}</Mono>
-        </>
-      }
+      headline={`Refused ${refusal.action}`}
       leading={
         <Lead tone="error">
           <ShieldAlert />
@@ -68,7 +64,7 @@ function Used(props: { use: DelegationUse }) {
         {ACTION[use.action]} in {use.workspace}
       </Text>
       <Text scale="body-small" tone="variant">
-        thread <Mono>{use.thread.slice(0, 8)}</Mono>
+        thread {use.thread.slice(0, 8)}
         {use.promptBytes > 0 ? (
           <>
             {' '}
@@ -95,51 +91,51 @@ function Lent(props: { delegation: Delegation }) {
         label={account}
         note={workspaces.map((one) => `${one.name} is ${one.repo} on ${one.machine}`).join(' · ')}
       >
-      <ListItem
-        headline={`Chat threads in ${names}`}
-        leading={
-          <Lead tone="tertiary">
-            <Bot />
-          </Lead>
-        }
-        stack
-        supporting={
-          <>
-            {MODE_LABEL[delegation.mode]} · ends <Num>{when(delegation.ends)}</Num> · approved with {delegation.passkey}
-          </>
-        }
-        trailing={
-          <Button variant="text" tone="error" onClick={() => setAsking(true)} disabled={revoke.isPending}>
-            Revoke
-          </Button>
-        }
-      />
-      {revoke.error ? (
-        <li className="devices__failed">
-          <ErrorSurface.Inline error={revoke.error} folded title={`The delegation of ${account} was not revoked`} />
-        </li>
-      ) : null}
-      {refused.map((one, at) => (
-        <Refused key={`${one.at}-${at}`} refusal={one} />
-      ))}
-      {uses.length > 0 ? (
-        <li className="delegations__log">
-          <Disclosure
-            summary={
-              <Text scale="body-medium">
-                <Num>{uses.length}</Num> {uses.length === 1 ? 'use' : 'uses'} since the hub started
-              </Text>
-            }
-            variant="quiet"
-          >
-            <ul className="delegations__uses">
-              {uses.map((one, at) => (
-                <Used key={`${one.at}-${at}`} use={one} />
-              ))}
-            </ul>
-          </Disclosure>
-        </li>
-      ) : null}
+        <ListItem
+          headline={`Chat threads in ${names}`}
+          leading={
+            <Lead tone="tertiary">
+              <Bot />
+            </Lead>
+          }
+          stack
+          supporting={
+            <>
+              {MODE_LABEL[delegation.mode]} · ends <Num>{when(delegation.ends)}</Num> · approved with {delegation.passkey}
+            </>
+          }
+          trailing={
+            <Button variant="text" tone="error" onClick={() => setAsking(true)} disabled={revoke.isPending}>
+              Revoke
+            </Button>
+          }
+        />
+        {revoke.error ? (
+          <li className="devices__failed">
+            <ErrorSurface.Inline error={revoke.error} folded title={`The delegation of ${account} was not revoked`} />
+          </li>
+        ) : null}
+        {refused.map((one, at) => (
+          <Refused key={`${one.at}-${at}`} refusal={one} />
+        ))}
+        {uses.length > 0 ? (
+          <li className="delegations__log">
+            <Disclosure
+              summary={
+                <Text scale="body-medium">
+                  <Num>{uses.length}</Num> {uses.length === 1 ? 'use' : 'uses'} since the hub started
+                </Text>
+              }
+              variant="quiet"
+            >
+              <ul className="delegations__uses">
+                {uses.map((one, at) => (
+                  <Used key={`${one.at}-${at}`} use={one} />
+                ))}
+              </ul>
+            </Disclosure>
+          </li>
+        ) : null}
       </Group>
       <Sheet
         actions={

@@ -28,19 +28,17 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 use yantra_core::chat::PermissionMode;
 use yantra_core::inventory::Inventory;
-use yantra_core::{delegate, github, notify, ssh, thread, workspace};
+use yantra_core::{github, notify, ssh, thread, workspace};
 
 use crate::chat::{self, Doing, Prompted};
 use crate::heartbeat::Fleet;
@@ -207,7 +205,7 @@ impl Delegations {
         let mut accounts = self.lock();
         let refused = &mut accounts.entry(account.to_owned()).or_default().refused;
         refused.push_front(Refusal {
-            at: now(),
+            at: passkey::now(),
             action: action.chars().take(120).collect(),
             status: status.as_u16(),
             said: said.to_owned(),
@@ -306,12 +304,6 @@ impl Drop for Reserved {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
 fn verb(status: StatusCode, said: impl Into<String>) -> Refused {
     Refused::Verb {
         status,
@@ -400,17 +392,11 @@ async fn listed<I: Inventory + Clone + Send + Sync + 'static>(
     }))
 }
 
-/// This hub's machine name, from the last tailnet look.
+/// This hub's name, which is the first label of its MagicDNS name.
 async fn hub(fleet: &Fleet) -> Option<String> {
     let model = fleet.model.read().await;
-    let machines = model.machines.as_deref()?.value().as_ref().ok()?;
-    let bound = &fleet.facts.listening_on;
-    let here = machines.iter().find(|machine| {
-        bound
-            .iter()
-            .any(|address| machine.addresses.contains(&address.ip()))
-    })?;
-    Some(here.name.clone())
+    let name = crate::api::this_node_name(&model, &fleet.facts.listening_on)?;
+    name.split('.').next().map(str::to_owned)
 }
 
 /// The owner with a full session cookie (decision 3). The socket's owner
@@ -756,9 +742,12 @@ fn outside(said: String) -> Refused {
     )
 }
 
-/// The row of `lent` that names workspace `name`, when the workspace still
-/// has the machine it had at approval (decision 6).
-fn named<'a>(lent: &'a Delegation, name: &str) -> Result<&'a Lent, Refused> {
+/// The row of `lent` that names workspace `name`, and the workspace, when it
+/// still has the machine it had at approval (decision 6).
+fn named<'a>(
+    lent: &'a Delegation,
+    name: &str,
+) -> Result<(&'a Lent, workspace::Workspace), Refused> {
     let scope = lent
         .workspaces
         .iter()
@@ -769,7 +758,7 @@ fn named<'a>(lent: &'a Delegation, name: &str) -> Result<&'a Lent, Refused> {
     if workspace.machine != scope.machine {
         return Err(changed(name));
     }
-    Ok(scope)
+    Ok((scope, workspace))
 }
 
 fn changed(name: &str) -> Refused {
@@ -797,7 +786,7 @@ async fn owned(fleet: &Fleet, lent: &Delegation, id: &str) -> Result<Row, Refuse
                 format!("thread {id} is not one that this account's delegation opened"),
             )
         })?;
-    let scope = named(lent, &row.workspace)?;
+    let (scope, _) = named(lent, &row.workspace)?;
     if row.machine != scope.machine || row.repo.as_deref().is_some_and(|repo| repo != scope.repo) {
         return Err(changed(&row.workspace));
     }
@@ -956,23 +945,21 @@ async fn start<I: Inventory + Clone + Send + Sync + 'static>(
 async fn started(fleet: &Fleet, lent: &Delegation, bytes: &Bytes) -> Result<Sent, Refused> {
     let asked: Start = body(bytes)?;
     sized(&asked.prompt)?;
-    let scope = named(lent, &asked.workspace)?;
+    let (scope, workspace) = named(lent, &asked.workspace)?;
     let store = fleet.store.as_ref().ok_or_else(no_store)?;
     let issue = asked.issue.as_deref().map(|issue| in_scope(issue, scope));
     let issue = issue.transpose()?;
     let reserved = fleet
         .delegations
-        .reserve(&lent.account, None, now())
+        .reserve(&lent.account, None, passkey::now())
         .map_err(limited)?;
-    let workspace = workspace::load(&asked.workspace)
-        .map_err(|_| outside(format!("workspace {} no longer loads", asked.workspace)))?;
     if repository(store, &workspace).await?.as_deref() != Some(scope.repo.as_str()) {
         return Err(changed(&asked.workspace));
     }
     let (thread, text) = match issue {
         None => (None, asked.prompt.clone()),
         Some(issue) => {
-            let opened = from_issue(fleet, store, lent, &asked.workspace, &issue).await?;
+            let opened = from_issue(fleet, store, lent, &workspace, &issue).await?;
             let text = format!("{}\n\n{}", opened.draft, asked.prompt);
             (Some(opened.thread), text)
         }
@@ -1011,9 +998,10 @@ async fn from_issue(
     fleet: &Fleet,
     store: &Store,
     lent: &Delegation,
-    name: &str,
+    workspace: &workspace::Workspace,
     issue: &github::IssueRef,
 ) -> Result<thread::Opened, Refused> {
+    let name = workspace.name.as_str();
     let refuse = |error: thread::Failed| verb(crate::write::from_thread(&error), chain(&error));
     let token = fleet
         .github
@@ -1024,11 +1012,10 @@ async fn from_issue(
         .await
         .map_err(refuse)?;
     crate::write::bind_new(store, name, &opened).await;
-    let machine = workspace::load(name).map(|workspace| workspace.machine);
     let kept = store.put_opener(
         name,
         &opened.thread,
-        machine.as_deref().unwrap_or_default(),
+        &workspace.machine,
         &opened.branch,
         &opened.worktree,
         &lent.account,
@@ -1055,7 +1042,7 @@ async fn prompt<I: Inventory + Clone + Send + Sync + 'static>(
         let key = key(&row.workspace, &row.id);
         let delegations = &state.fleet.delegations;
         let reserved = delegations
-            .reserve(&lent.account, Some(&key), now())
+            .reserve(&lent.account, Some(&key), passkey::now())
             .map_err(limited)?;
         let (fleet, text) = (&state.fleet, asked.prompt.clone());
         send(
@@ -1106,12 +1093,12 @@ async fn send(
         Prompted::Started => "start",
     };
     let used = Use {
-        at: now(),
+        at: passkey::now(),
         action,
         workspace: workspace.to_owned(),
         thread: thread.clone(),
         prompt_bytes: prompt.len(),
-        prompt_sha256: sha256(prompt),
+        prompt_sha256: passkey::hash(prompt),
     };
     tracing::info!(
         "delegated {action}: account={account} workspace={workspace} thread={thread} prompt_bytes={} prompt_sha256={}",
@@ -1137,13 +1124,6 @@ async fn send(
     })
 }
 
-fn sha256(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 /// Follows a thread until no delegated turn runs or waits in it, then keeps
 /// its last message and its pull request and frees its place in the budget.
 /// It is the one place here that reads a machine after a prompt.
@@ -1151,17 +1131,15 @@ async fn follow(fleet: Fleet, lent: Delegation, workspace: String, thread: Strin
     let key = key(&workspace, &thread);
     loop {
         fleet.chats.idle(&workspace, &thread).await;
-        let seen = Seen {
-            last_message: chat::last_reply(fleet.chats.clone(), &workspace, &thread)
-                .await
-                .unwrap_or_else(|said| {
-                    tracing::warn!(
-                        "delegated thread {thread}: its last message was not read: {said}"
-                    );
-                    None
-                }),
-            pull: pull(&fleet, &lent, &workspace, &thread).await,
-        };
+        let (said, pull) = tokio::join!(
+            chat::last_reply(fleet.chats.clone(), &workspace, &thread),
+            pull(&fleet, &lent, &workspace, &thread),
+        );
+        let last_message = said.unwrap_or_else(|said| {
+            tracing::warn!("delegated thread {thread}: its last message was not read: {said}");
+            None
+        });
+        let seen = Seen { last_message, pull };
         let mut accounts = fleet.delegations.lock();
         let Some(held) = accounts.get_mut(&lent.account) else {
             return;
@@ -1238,7 +1216,7 @@ async fn stop<I: Inventory + Clone + Send + Sync + 'static>(
         row.id
     );
     let used = Use {
-        at: now(),
+        at: passkey::now(),
         action: "stop",
         workspace: row.workspace.clone(),
         thread: row.id.clone(),
@@ -1269,7 +1247,8 @@ async fn wait<I: Inventory + Clone + Send + Sync + 'static>(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Waited>, Refused> {
     let lent = delegate(&state, &from, &headers).await?;
-    let limit = limit(query.as_deref()).map_err(|said| verb(StatusCode::BAD_REQUEST, said))?;
+    let limit = crate::tasks::limit(query.as_deref())
+        .map_err(|said| verb(StatusCode::BAD_REQUEST, said))?;
     let row = owned(&state.fleet, &lent, &id).await;
     let row = noted(&state.fleet.delegations, &lent.account, "wait", row)?;
     let key = key(&row.workspace, &row.id);
@@ -1280,7 +1259,6 @@ async fn wait<I: Inventory + Clone + Send + Sync + 'static>(
         tokio::spawn(follow(fleet, lent.clone(), workspace, row.id.clone()));
     }
     let mut changed = delegations.0.changed.subscribe();
-    let mut closing = state.fleet.closing.subscribe();
     let settled = async {
         while delegations.running(&lent.account, &key) {
             if changed.changed().await.is_err() {
@@ -1288,17 +1266,16 @@ async fn wait<I: Inventory + Clone + Send + Sync + 'static>(
             }
         }
     };
-    let timed_out = tokio::select! {
-        biased;
-        () = settled => false,
-        _ = closing.wait_for(|closing| *closing) => {
-            return Err(verb(
+    let waited = tokio::time::timeout(limit, settled);
+    let timed_out = crate::tasks::until_closing(&state.fleet.closing, waited)
+        .await
+        .ok_or_else(|| {
+            verb(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "yantrad is shutting down; wait again once it is back",
-            ));
-        }
-        () = tokio::time::sleep(limit) => true,
-    };
+            )
+        })?
+        .is_err();
     // A revoke forgets the account, which ends the wait above.
     if passkeys.delegation(&lent.account, lent.uid).is_none() {
         return Err(Refused::Account(Some(lent.account)));
@@ -1307,22 +1284,6 @@ async fn wait<I: Inventory + Clone + Send + Sync + 'static>(
         thread: Thread::of(&state.fleet, &lent.account, row),
         wait_timed_out: timed_out,
     }))
-}
-
-/// `timeoutMs` and nothing else, capped at [`delegate::WAIT_LIMIT`].
-fn limit(query: Option<&str>) -> Result<Duration, String> {
-    match query.filter(|query| !query.is_empty()) {
-        None => Ok(delegate::WAIT),
-        Some(query) => query
-            .strip_prefix("timeoutMs=")
-            .and_then(|ms| ms.parse().ok())
-            .map(|ms| Duration::from_millis(ms).min(delegate::WAIT_LIMIT))
-            .ok_or_else(|| {
-                format!(
-                    "a wait takes one `timeoutMs` in milliseconds and nothing else, not `{query}`"
-                )
-            }),
-    }
 }
 
 /// The owner's list and the terms the browser writes, for the check in
@@ -1354,7 +1315,7 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                 workspace: "mcp-gateway".to_owned(),
                 thread: "5a1b2c3d4e5f6a7b".to_owned(),
                 prompt_bytes: 412,
-                prompt_sha256: sha256("fix the build"),
+                prompt_sha256: passkey::hash("fix the build"),
             }],
             refused: vec![Refusal {
                 at: 1_796_090_400,
@@ -1379,6 +1340,7 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
 mod tests {
     use super::*;
     use std::net::{IpAddr, SocketAddr};
+    use std::time::Duration;
     use yantra_core::inventory::{Caller, Fake};
 
     const PHONE: &str = "100.64.0.9";
@@ -1538,24 +1500,6 @@ mod tests {
         assert_eq!(status("not an issue"), Some(StatusCode::BAD_REQUEST));
     }
 
-    #[test]
-    fn a_wait_takes_one_timeout_and_caps_it() {
-        assert_eq!(limit(None), Ok(delegate::WAIT));
-        assert_eq!(limit(Some("timeoutMs=250")), Ok(Duration::from_millis(250)));
-        assert_eq!(limit(Some("timeoutMs=99999999")), Ok(delegate::WAIT_LIMIT));
-        assert!(limit(Some("timeoutMs=1&x=2")).is_err());
-        assert!(limit(Some("thread=a")).is_err());
-    }
-
-    /// An account of this machine that is not the daemon's.
-    fn nobody() -> (String, u32) {
-        let user = nix::unistd::User::from_name("nobody")
-            .ok()
-            .flatten()
-            .expect("this machine has the account nobody");
-        (user.name, user.uid.as_raw())
-    }
-
     struct Hub {
         app: Router,
         passkeys: passkey::Passkeys,
@@ -1571,7 +1515,7 @@ mod tests {
     fn hub() -> Hub {
         let passkeys = passkey::Passkeys::memory();
         let (mut soft, token, _) = passkey::tests::enrolled(&passkeys, "iPhone");
-        let (account, uid) = nobody();
+        let (account, uid) = passkey::tests::nobody();
         let terms = passkey::tests::terms(&account, &["web"]);
         passkey::tests::delegated(&passkeys, &mut soft, &terms, uid);
         let mine = |node: &str| Caller {
@@ -1922,13 +1866,5 @@ mod tests {
         );
         // The thread stays.
         assert!(store.get("web", "mine").await.expect("a read").is_some());
-    }
-
-    #[test]
-    fn a_use_is_logged_by_length_and_hash() {
-        assert_eq!(
-            sha256("abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
     }
 }

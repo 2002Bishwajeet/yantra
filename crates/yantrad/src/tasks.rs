@@ -410,7 +410,10 @@ async fn wait<I: Inventory + Clone + Send + Sync + 'static>(
 
 /// `None` once the daemon begins to shut down, because axum's graceful
 /// shutdown waits for every request in flight and systemd would kill it.
-async fn until_closing<F: Future>(closing: &watch::Sender<bool>, wait: F) -> Option<F::Output> {
+pub(crate) async fn until_closing<F: Future>(
+    closing: &watch::Sender<bool>,
+    wait: F,
+) -> Option<F::Output> {
     let mut closing = closing.subscribe();
     tokio::select! {
         biased;
@@ -420,7 +423,7 @@ async fn until_closing<F: Future>(closing: &watch::Sender<bool>, wait: F) -> Opt
 }
 
 /// `timeoutMs` and nothing else, capped at [`delegate::WAIT_LIMIT`].
-fn limit(query: Option<&str>) -> Result<Duration, String> {
+pub(crate) fn limit(query: Option<&str>) -> Result<Duration, String> {
     let mut asked = None;
     for pair in query
         .unwrap_or_default()

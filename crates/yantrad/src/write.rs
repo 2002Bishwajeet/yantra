@@ -5400,23 +5400,13 @@ mod tests {
         assert!(matches!(refused, Refused::OwnAddress(_)), "{refused:?}");
     }
 
-    /// An account of this machine that is not the daemon's and is in no
-    /// `yantra` group, for a test that needs a real peer uid.
-    fn nobody() -> (String, u32) {
-        let user = User::from_name("nobody")
-            .ok()
-            .flatten()
-            .expect("this machine has the account nobody");
-        (user.name, user.uid.as_raw())
-    }
-
     /// ADR-0049 decision 14: every check of a caller refuses a delegate, and
     /// the gate passes it on the delegated routes alone, with no upgrade.
     #[tokio::test]
     async fn a_delegate_passes_no_owner_check_and_the_gate_opens_only_the_delegated_routes() {
         use axum::http::Method;
 
-        let (name, uid) = nobody();
+        let (name, uid) = passkey::tests::nobody();
         let (passkeys, _) = lending(&name, uid);
         let bound = [SocketAddr::new(address(1), 7717)];
         let authoriser = Authoriser::new(mine(1), &bound, std::path::Path::new("s"), passkeys);
@@ -5498,7 +5488,7 @@ mod tests {
     /// lends takes none. The `yantra` group's case is `classify`'s.
     #[test]
     fn root_the_daemons_account_and_the_proxy_account_take_no_delegation() {
-        let (name, uid) = nobody();
+        let (name, uid) = passkey::tests::nobody();
         let me = User::from_uid(nix::unistd::geteuid())
             .ok()
             .flatten()

@@ -49,7 +49,7 @@ describe('Delegations', () => {
   it('shows each refused call first, and keeps the uses behind a disclosure', async () => {
     mount({ 'GET /api/delegations': [200, LISTED] })
     const group = await screen.findByRole('region', { name: 'biswa' })
-    expect(within(group).getByText('GET /workspaces')).toBeTruthy()
+    expect(within(group).getByText('Refused GET /workspaces')).toBeTruthy()
     expect(within(group).getByText(/^Answered/).textContent).toContain('403 · outside the delegated routes')
     const uses = within(group).getByRole('button', { name: /1 use since the hub started/ })
     expect(uses.getAttribute('aria-expanded')).toBe('false')

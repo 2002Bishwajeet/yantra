@@ -38,7 +38,7 @@ test.describe('delegations', () => {
     await expect(one.getByText('Chat threads in yantra-web')).toBeVisible()
     await expect(one.getByText(/Accept edits · ends .* · approved with iPhone/)).toBeVisible()
     await expect(one.getByText('yantra-web is 2002Bishwajeet/yantra on cachyos-g14')).toBeVisible()
-    await expect(one.getByText('GET /workspaces')).toBeVisible()
+    await expect(one.getByText('Refused GET /workspaces')).toBeVisible()
     await expect(one.getByText(/Answered 403 · outside the delegated routes/)).toBeVisible()
 
     const uses = one.getByRole('button', { name: /2 uses since the hub started/ })
