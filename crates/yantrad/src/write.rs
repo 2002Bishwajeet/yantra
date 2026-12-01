@@ -5508,6 +5508,102 @@ mod tests {
         assert_eq!(status(&proxied, &name), Some(StatusCode::BAD_REQUEST));
     }
 
+    /// Every `(method, path)` that the routers under `/api` declare, read
+    /// from their sources: each `.route("…", …)` before the file's tests.
+    fn declared() -> Vec<(String, String)> {
+        let sources = [
+            include_str!("api.rs"),
+            include_str!("carry.rs"),
+            include_str!("chat.rs"),
+            include_str!("delegation.rs"),
+            include_str!("dictate.rs"),
+            include_str!("guest.rs"),
+            include_str!("layout.rs"),
+            include_str!("mcp.rs"),
+            include_str!("mic.rs"),
+            include_str!("passkey.rs"),
+            include_str!("placement.rs"),
+            include_str!("push.rs"),
+            include_str!("tasks.rs"),
+            include_str!("terminal.rs"),
+            include_str!("write.rs"),
+        ];
+        let mut found = Vec::new();
+        for source in sources {
+            let routers = source.split("mod tests {").next().unwrap_or(source);
+            for call in routers.split(".route(").skip(1) {
+                // The call's own text, up to the bracket that closes it.
+                let mut depth = 1usize;
+                let end = call.find(|c| {
+                    depth = match c {
+                        '(' => depth + 1,
+                        ')' => depth - 1,
+                        _ => depth,
+                    };
+                    depth == 0
+                });
+                let call = &call[..end.expect("a route call closes")];
+                let mut quoted = call.split('"');
+                let (Some(_), Some(path), Some(_)) = (quoted.next(), quoted.next(), quoted.next())
+                else {
+                    panic!("a route with no path: {call}");
+                };
+                let handlers = &call[call.find(',').expect("a path and its handlers")..];
+                for method in ["get", "post", "put", "patch", "delete"] {
+                    let names = handlers.match_indices(&format!("{method}(")).any(|(at, _)| {
+                        let before = handlers[..at].chars().next_back();
+                        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    });
+                    if names {
+                        found.push((method.to_uppercase(), path.to_owned()));
+                    }
+                }
+            }
+        }
+        // The one route in these files that is not under `/api`: the join script.
+        found.retain(|route| *route != ("GET".to_owned(), "/join".to_owned()));
+        found
+    }
+
+    /// ADR-0049 decision 14: the table holds every route, so a new route is
+    /// decided for a delegate before it ships.
+    #[test]
+    fn the_route_table_holds_every_api_route_and_no_other() {
+        use crate::routes::ROUTES;
+
+        let declared = declared();
+        assert!(declared.len() > 100, "the sources were read: {declared:?}");
+        for (method, path) in &declared {
+            assert!(
+                ROUTES.iter().any(|(m, p, _)| m == method && p == path),
+                "{method} {path} is not in tests/common/routes.rs: add it there, and say whether a delegate reaches it"
+            );
+        }
+        for (method, path, _) in ROUTES {
+            assert!(
+                declared.iter().any(|(m, p)| m == method && p == path),
+                "{method} {path} is in tests/common/routes.rs and no router declares it"
+            );
+        }
+    }
+
+    #[test]
+    fn the_gate_opens_exactly_the_tables_lent_routes_to_a_delegate() {
+        use crate::routes::{ROUTES, Reach, sample};
+
+        for (method, path, reach) in ROUTES {
+            let method: axum::http::Method = method.parse().expect("a method");
+            assert_eq!(
+                delegate_may(&method, &sample(path)),
+                *reach == Reach::Lent,
+                "{method} {path}"
+            );
+        }
+        // `Open` is the gate's own short list, less the step that asks `allowed`.
+        let open: Vec<_> = ROUTES.iter().filter(|route| route.2 == Reach::Open).collect();
+        assert_eq!(open, [&("GET", "/about", Reach::Open), &("POST", "/join", Reach::Open)]);
+    }
+
     #[test]
     fn a_delegate_may_use_the_delegated_routes_and_nothing_else() {
         use axum::http::Method;

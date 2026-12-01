@@ -50,6 +50,10 @@ mod placement;
 mod push;
 mod refresh;
 mod room;
+// ADR-0049 decision 14: the route table, which `tests/delegation.rs` walks too.
+#[cfg(test)]
+#[path = "../tests/common/routes.rs"]
+mod routes;
 mod store;
 mod tasks;
 mod terminal;
