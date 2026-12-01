@@ -338,7 +338,7 @@ state ([ADR-0047](adr/0047-the-dashboard-gets-web-push.md)).
 
 ## Read next
 
-- [`README.md`](../README.md) — install and usage
+- [`README.md`](../README.md) — what it is and how to start; [`usage.md`](usage.md) holds the commands
 - [`tracker.md`](../tracker.md) — what is decided, open, and at risk, right now
 - [`crates/*/tracker.md`](../crates/) — **the invariants**, filed with the crate each one binds. The
   highest-value thing in the repo: most of them were earned by a bug that presented as something
