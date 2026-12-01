@@ -1193,9 +1193,11 @@ cookie.
   still sends the `POST`. A frame over 1 KiB closes the socket.
 - **A guest's socket only reads.** `chat::Watcher` passes a `ping` and drops every other frame and
   every binary frame with no reply. It sends each `error` frame again as `{type, kind, said}` with
-  a fixed text for each kind, and `notLoggedIn` becomes `unreachable`. A `turn.completed` loses its
-  `message`. So no ssh or git text, no machine, no account and no command reaches a guest. What the
-  agent wrote passes unchanged. A new `Kind` does not compile until it has a guest text.
+  a fixed text for each kind, and `notLoggedIn` becomes `unreachable`. A failed turn also
+  sends an `unreachable`, on a socket that stays open, so the page reads one as "cannot be reached"
+  only when a close follows it. A `turn.completed` loses its `message`. So no ssh or git text, no
+  machine, no account and no command reaches a guest. What the agent wrote passes unchanged. A new
+  `Kind` does not compile until it has a guest text.
 - **The log names a lease id and a node.** It never names a code or a token. A cookie that another
   node sends is a warning with both.
 - **The invite and *End* have no CLI verb yet**, and

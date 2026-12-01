@@ -12,7 +12,7 @@ export type Trouble =
   | 'refused'
   // The thread was removed.
   | 'gone'
-  // The owner's machine does not answer. The socket reopens by itself.
+  // The daemon could not attach the thread and closed the socket, which reopens by itself.
   | 'unreachable'
 
 /** The rest are the owner's: a turn that failed is in the timeline, and a
@@ -51,14 +51,18 @@ export function useWatch(onEnded: (why: VisitErrorKind) => void) {
 
   useEffect(() => {
     let over = false
+    // The daemon said `unreachable` and no event followed.
+    let unreached = false
     const socket = openChat(guestChatAddress, {
       onOpen: () => setLink('open'),
       onDropped: () => {
         setLink('connecting')
+        if (unreached) setTrouble('unreachable')
         check()
       },
       onRestart: () => dispatch({ type: 'reset' }),
       onEvent: (event) => {
+        unreached = false
         // The daemon attached the thread again, so it answers.
         if (event.type === 'thread.started') setTrouble(null)
         dispatch({ type: 'event', event })
@@ -67,6 +71,12 @@ export function useWatch(onEnded: (why: VisitErrorKind) => void) {
       onError: (error) => {
         const next = troubleOf(error.kind)
         if (next === null) return
+        // A failed turn says this too, on a socket that stays open, and the
+        // timeline has that turn's end. Only the close after it is trouble.
+        if (next === 'unreachable') {
+          unreached = true
+          return
+        }
         setTrouble(next)
         // A lease that ended refuses the upgrade, and only the heartbeat can say so.
         if (next === 'refused') check()

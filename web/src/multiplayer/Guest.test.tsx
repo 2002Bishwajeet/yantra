@@ -273,12 +273,38 @@ describe('trouble on the socket', () => {
   it('says the session cannot be reached, until the daemon attaches it again', async () => {
     const socket = await watching()
     says(socket, { type: 'error', kind: 'unreachable', said: 'the session cannot be reached now' })
+    act(() => socket.end(true))
     expect(screen.getByRole('status').textContent).toContain('The session cannot be reached now. This page tries again.')
     expect(screen.getByText('Connecting')).toBeTruthy()
 
-    says(socket, thread)
+    // The page does try again: the next socket opens after the first pause.
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(2), { timeout: 3000 })
+    const next = FakeSocket.all[1]!
+    act(() => next.open())
+    expect(screen.getByText('Connecting')).toBeTruthy()
+    says(next, thread)
     expect(screen.getByRole('status').textContent).toContain('Nothing asked yet')
     expect(screen.getByText('Live')).toBeTruthy()
+  })
+
+  it('keeps the timeline status when a failed turn says unreachable and the socket stays open', async () => {
+    const socket = await watching()
+    says(
+      socket,
+      thread,
+      turnStarted,
+      { threadId: 'a', cursor: '7:60:0', type: 'turn.completed', payload: { state: 'failed' } },
+      { type: 'error', kind: 'unreachable', said: 'the agent is not logged in, and only the owner can log it in' },
+    )
+    expect(screen.getByRole('status').textContent).toContain('The last turn failed')
+    expect(screen.getByText('Live')).toBeTruthy()
+
+    says(socket, { ...turnStarted, cursor: '7:70:0' })
+    expect(screen.getByRole('status').textContent).toContain('The agent is working')
+    // A network drop after that turn began is not the daemon's refusal.
+    act(() => socket.end(false))
+    expect(screen.getByText('Connecting')).toBeTruthy()
+    expect(screen.getByRole('status').textContent).toContain('The agent is working')
   })
 
   it('offers another try when the socket is refused and the lease lives', async () => {
