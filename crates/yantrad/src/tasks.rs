@@ -223,6 +223,7 @@ async fn scoped<I: Inventory>(
         Who::Owner(caller, _) => Ok((caller.node, None)),
         Who::Reader(_) => Err(Refused::ReadOnly),
         Who::Agent { caller, workspace } => Ok((caller.node, Some(workspace))),
+        Who::Delegate { .. } => Err(Refused::DelegateScope),
     }
 }
 
@@ -236,6 +237,7 @@ async fn seen<I: Inventory>(
     match identify(&state.authoriser, from, headers).await? {
         Who::Owner(..) | Who::Reader(_) => Ok(None),
         Who::Agent { workspace, .. } => Ok(Some(workspace)),
+        Who::Delegate { .. } => Err(Refused::DelegateScope),
     }
 }
 

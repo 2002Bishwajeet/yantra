@@ -10,6 +10,12 @@
 //! either's `X-Forwarded-For` is the caller. The daemon's own account or a member
 //! of the `yantra` group is this machine; any other account may only join itself.
 //!
+//! **One exception: an account the owner lent a delegation**
+//! ([ADR-0049](../../../docs/adr/0049-the-owner-delegates-chat-threads-to-a-hub-account.md)).
+//! Its uid on the socket is the proof, and it presents nothing. It is
+//! [`Who::Delegate`], and the gate passes it on [`delegate_may`]'s routes
+//! only. On TCP it is refused as every local account is.
+//!
 //! Until Y-112 the API answered 405 to every write and the dashboard handed
 //! over a command to paste into a terminal, which from a phone is worth
 //! nothing. These routes are the CLI's own verbs and nothing more: the daemon
@@ -99,8 +105,8 @@ enum Hop {
     /// The daemon's own account or a member of [`GROUP`], so the caller is
     /// this machine.
     Owner,
-    /// Any other account, by name.
-    Other(String),
+    /// Any other account, by name and uid.
+    Other(String, u32),
     /// No credentials, or a lookup that failed.
     Unknown,
 }
@@ -134,12 +140,22 @@ pub(crate) enum Who {
     Reader(Caller),
     /// A session or Chat turn the daemon started, by the workspace it is in.
     Agent { caller: Caller, workspace: String },
+    /// A hub account the owner lent a delegation (ADR-0049 decision 2). It
+    /// passes the gate on [`delegate_may`]'s routes, and every other check
+    /// of a caller refuses it.
+    Delegate {
+        caller: Caller,
+        delegation: passkey::Delegation,
+    },
 }
 
 impl Who {
     pub(crate) fn caller(&self) -> &Caller {
         match self {
-            Self::Owner(caller, _) | Self::Reader(caller) | Self::Agent { caller, .. } => caller,
+            Self::Owner(caller, _)
+            | Self::Reader(caller)
+            | Self::Agent { caller, .. }
+            | Self::Delegate { caller, .. } => caller,
         }
     }
 }
@@ -150,6 +166,8 @@ enum Presented {
     Socket,
     Session(passkey::Session),
     Agent(String),
+    /// Another account on the socket with a live delegation (ADR-0049).
+    Delegate(passkey::Delegation),
 }
 
 impl<I: Inventory> Authoriser<I> {
@@ -240,7 +258,7 @@ impl<I: Inventory> Authoriser<I> {
             Hop::Owner => self.bound.first().copied().ok_or(Refused::Hop(
                 "this daemon bound no address to name this machine by",
             )),
-            Hop::Other(name) => Err(Refused::Account(Some(name.clone()))),
+            Hop::Other(name, _) => Err(Refused::Account(Some(name.clone()))),
             Hop::Unknown => Err(Refused::Account(None)),
         }
     }
@@ -248,11 +266,17 @@ impl<I: Inventory> Authoriser<I> {
     /// What the request presents. On the network that is a live session
     /// cookie or an agent token, and anything else is 401 (ADR-0044
     /// decisions 5, 11 and 12). The socket's owner presents nothing
-    /// (decision 10), and any other socket account is refused as before.
+    /// (decision 10). Any other socket account presents its uid, which passes
+    /// only while a delegation names it and the account it resolves to
+    /// (ADR-0049 decision 2).
     fn presented(&self, hop: &Hop, headers: &HeaderMap) -> Result<Presented, Refused> {
         match hop {
             Hop::Owner => Ok(Presented::Socket),
-            Hop::Other(name) => Err(Refused::Account(Some(name.clone()))),
+            Hop::Other(name, uid) => self
+                .passkeys
+                .delegation(name, *uid)
+                .map(Presented::Delegate)
+                .ok_or_else(|| Refused::Account(Some(name.clone()))),
             Hop::Unknown => Err(Refused::Account(None)),
             // Refused whatever it carries, so it names the socket first.
             Hop::Tcp(from) if self.bound.contains(from) => {
@@ -283,12 +307,18 @@ impl<I: Inventory> Authoriser<I> {
         }
         let presented = self.presented(hop, headers)?;
         let signed_in = matches!(presented, Presented::Session(_));
+        // A delegate's caller is this machine, as an account that joins itself is.
+        let hop = match presented {
+            Presented::Delegate(_) => &Hop::Owner,
+            _ => hop,
+        };
         let caller = self.judge(hop, headers, signed_in).await?;
         Ok(match presented {
             Presented::Socket => Who::Owner(caller, None),
             Presented::Session(session) if session.read_only => Who::Reader(caller),
             Presented::Session(session) => Who::Owner(caller, Some(session)),
             Presented::Agent(workspace) => Who::Agent { caller, workspace },
+            Presented::Delegate(delegation) => Who::Delegate { caller, delegation },
         })
     }
 
@@ -369,17 +399,17 @@ fn account(uid: u32) -> Hop {
         return Hop::Unknown;
     };
     match Group::from_name(GROUP) {
-        Ok(group) => classify(user.name, user.gid, group.as_ref()),
+        Ok(group) => classify(user.name, uid, user.gid, group.as_ref()),
         Err(_) => Hop::Unknown,
     }
 }
 
 /// Membership is the primary gid or the group's member list.
-fn classify(name: String, gid: Gid, group: Option<&Group>) -> Hop {
+fn classify(name: String, uid: u32, gid: Gid, group: Option<&Group>) -> Hop {
     if group.is_some_and(|group| group.gid == gid || group.mem.contains(&name)) {
         Hop::Owner
     } else {
-        Hop::Other(name)
+        Hop::Other(name, uid)
     }
 }
 
@@ -549,6 +579,7 @@ pub(crate) async fn allowed<I: Inventory>(
         Who::Owner(caller, _) => Ok(caller),
         Who::Reader(_) => Err(Refused::ReadOnly),
         Who::Agent { .. } => Err(Refused::AgentScope),
+        Who::Delegate { .. } => Err(Refused::DelegateScope),
     }
 }
 
@@ -563,6 +594,7 @@ pub(crate) async fn reading<I: Inventory>(
     match identify(authoriser, peer, headers).await? {
         Who::Owner(caller, _) | Who::Reader(caller) => Ok(caller),
         Who::Agent { .. } => Err(Refused::AgentScope),
+        Who::Delegate { .. } => Err(Refused::DelegateScope),
     }
 }
 
@@ -629,6 +661,7 @@ pub(crate) async fn allowed_socket<I: Inventory>(
         }
         Who::Reader(_) => Err(Refused::ReadOnly),
         Who::Agent { .. } => Err(Refused::AgentScope),
+        Who::Delegate { .. } => Err(Refused::DelegateScope),
     }
 }
 
@@ -645,6 +678,7 @@ pub(crate) async fn signed_in_socket<I: Inventory>(
         Who::Owner(_, None) => Err(Refused::SignIn),
         Who::Reader(_) => Err(Refused::ReadOnly),
         Who::Agent { .. } => Err(Refused::AgentScope),
+        Who::Delegate { .. } => Err(Refused::DelegateScope),
     }
 }
 
@@ -745,7 +779,15 @@ async fn passes<I: Inventory>(
     }
     match who {
         Who::Agent { .. } if !agent_may(method, path) => Err(Refused::AgentScope),
-        Who::Owner(..) | Who::Reader(_) | Who::Agent { .. } => Ok(()),
+        // Denied by default: a new route is closed to a delegate until
+        // `delegate_may` names it. No upgrade is on that list.
+        Who::Delegate { .. }
+            if !delegate_may(method, path)
+                || headers.contains_key(axum::http::header::UPGRADE) =>
+        {
+            Err(Refused::DelegateScope)
+        }
+        Who::Owner(..) | Who::Reader(_) | Who::Agent { .. } | Who::Delegate { .. } => Ok(()),
     }
 }
 
@@ -842,9 +884,24 @@ fn agent_may(method: &axum::http::Method, path: &str) -> bool {
     }
 }
 
+/// ADR-0049 decisions 7, 9 and 11: the delegated routes, and nothing else.
+/// Each handler there checks the delegation, the workspace and the thread.
+pub(crate) fn delegate_may(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match parts.as_slice() {
+        ["delegated"] | ["delegated", "threads", _] | ["delegated", "threads", _, "wait"] => {
+            method == Method::GET
+        }
+        ["delegated", "threads"] => method == Method::GET || method == Method::POST,
+        ["delegated", "threads", _, "prompt" | "stop"] => method == Method::POST,
+        _ => false,
+    }
+}
+
 fn admit(hop: Hop, user: Option<&str>) -> Hop {
     match hop {
-        Hop::Other(name) if user.is_none_or(|user| user == name) => Hop::Owner,
+        Hop::Other(name, _) if user.is_none_or(|user| user == name) => Hop::Owner,
         hop => hop,
     }
 }
@@ -4684,6 +4741,8 @@ pub(crate) enum Refused {
     /// ADR-0044 decision 12: an agent token outside its workspace's room and
     /// task routes.
     AgentScope,
+    /// ADR-0049 decision 14: a delegate outside the delegated routes.
+    DelegateScope,
     /// The 2026-11-24 note on decisions 4 and 9: a read-only session on
     /// anything but a `GET` that only reads.
     ReadOnly,
@@ -4751,7 +4810,8 @@ impl IntoResponse for Refused {
             Self::Account(Some(name)) => (
                 StatusCode::FORBIDDEN,
                 format!(
-                    "the account {name} is not this machine's owner, so it may only join itself"
+                    "the account {name} is not this machine's owner, so it may only join itself. \
+                     To let it start Chat threads, the owner approves a delegation in the dashboard: Settings, Delegations"
                 ),
             ),
             Self::Account(None) => (
@@ -4780,6 +4840,12 @@ impl IntoResponse for Refused {
                 StatusCode::FORBIDDEN,
                 "an agent reaches only its own workspace's room and task tools".to_owned(),
             ),
+            Self::DelegateScope => (
+                StatusCode::FORBIDDEN,
+                "a delegate starts, steers, stops and reads its own Chat threads, and nothing else. \
+                 The owner does the rest in the dashboard"
+                    .to_owned(),
+            ),
             // The dashboard reads this prefix (`web/src/api/errors.ts`).
             Self::ReadOnly => (
                 StatusCode::FORBIDDEN,
@@ -4800,6 +4866,8 @@ mod tests {
     use yantra_core::inventory::Fake;
 
     const ME: u64 = 1;
+    /// The uid of the account `karigar`, which is not this machine's owner.
+    const KARIGAR: u32 = 1001;
 
     fn caller(user: u64, tags: &[&str]) -> Caller {
         Caller {
@@ -5198,9 +5266,200 @@ mod tests {
                 .is_ok()
         );
 
-        let hop = Hop::Other("karigar".to_owned());
+        let hop = Hop::Other("karigar".to_owned(), KARIGAR);
         let refused = authoriser.decide(&hop, &cookie).await.expect_err("karigar");
         assert!(matches!(refused, Refused::Account(Some(_))), "{refused:?}");
+    }
+
+    /// A store with one passkey and a delegation for `account`, whose uid is `uid`.
+    fn lending(account: &str, uid: u32) -> (Passkeys, passkey::Delegation) {
+        let passkeys = Passkeys::memory();
+        let (mut soft, ..) = passkey::tests::enrolled(&passkeys, "iPhone");
+        let terms = passkey::tests::terms(account, &["web"]);
+        let made = passkey::tests::delegated(&passkeys, &mut soft, &terms, uid);
+        (passkeys, made)
+    }
+
+    /// ADR-0049 decision 2: the uid on the socket is the proof, while a live
+    /// row names it and the account it resolves to.
+    #[tokio::test]
+    async fn an_account_with_a_live_delegation_is_a_delegate_and_this_machine_is_its_caller() {
+        let (passkeys, made) = lending("karigar", KARIGAR);
+        let bound = [SocketAddr::new(address(1), 7717)];
+        let authoriser =
+            Authoriser::new(mine(1), &bound, std::path::Path::new("s"), passkeys.clone());
+        let none = HeaderMap::new();
+        let karigar = Hop::Other("karigar".to_owned(), KARIGAR);
+
+        let who = authoriser.decide(&karigar, &none).await;
+        assert!(
+            matches!(&who, Ok(Who::Delegate { caller, delegation })
+                if *delegation == made && caller.user == ME),
+            "{who:?}"
+        );
+
+        for (hop, why) in [
+            (
+                Hop::Other("karigar".to_owned(), KARIGAR + 1),
+                "another uid with the same name",
+            ),
+            (
+                Hop::Other("deploy".to_owned(), KARIGAR),
+                "the uid names another account now",
+            ),
+        ] {
+            let refused = authoriser.decide(&hop, &none).await.expect_err(why);
+            assert!(matches!(refused, Refused::Account(Some(_))), "{why}");
+        }
+
+        passkeys.revoke_delegation("karigar").expect("in memory");
+        let refused = authoriser
+            .decide(&karigar, &none)
+            .await
+            .expect_err("revoked");
+        assert!(matches!(refused, Refused::Account(Some(_))), "{refused:?}");
+    }
+
+    /// ADR-0049 decision 2: a delegation opens no TCP door. A request from the
+    /// hub's own address is refused as before, and the refusal names the socket.
+    #[tokio::test]
+    async fn the_hubs_own_address_is_refused_on_tcp_with_a_delegation() {
+        let (passkeys, _) = lending("karigar", KARIGAR);
+        let bound = [SocketAddr::new(address(1), 7717)];
+        let authoriser = Authoriser::new(mine(1), &bound, std::path::Path::new("s"), passkeys);
+
+        let refused = identify(&authoriser, &tcp(address(1)), &HeaderMap::new())
+            .await
+            .expect_err("any account here could have sent it");
+
+        assert!(matches!(refused, Refused::OwnAddress(_)), "{refused:?}");
+    }
+
+    /// An account of this machine that is not the daemon's and is in no
+    /// `yantra` group, for a test that needs a real peer uid.
+    fn nobody() -> (String, u32) {
+        let user = User::from_name("nobody")
+            .ok()
+            .flatten()
+            .expect("this machine has the account nobody");
+        (user.name, user.uid.as_raw())
+    }
+
+    /// ADR-0049 decision 14: every check of a caller refuses a delegate, and
+    /// the gate passes it on the delegated routes alone, with no upgrade.
+    #[tokio::test]
+    async fn a_delegate_passes_no_owner_check_and_the_gate_opens_only_the_delegated_routes() {
+        use axum::http::Method;
+
+        let (name, uid) = nobody();
+        let (passkeys, _) = lending(&name, uid);
+        let bound = [SocketAddr::new(address(1), 7717)];
+        let authoriser = Authoriser::new(mine(1), &bound, std::path::Path::new("s"), passkeys);
+        let (peer, none) = (Peer::Unix(Some(uid)), HeaderMap::new());
+
+        let who = identify(&authoriser, &peer, &none).await;
+        assert!(matches!(who, Ok(Who::Delegate { .. })), "{who:?}");
+        for (check, refused) in [
+            ("allowed", allowed(&authoriser, &peer, &none).await.map(drop)),
+            ("reading", reading(&authoriser, &peer, &none).await.map(drop)),
+            (
+                "allowed_socket",
+                allowed_socket(&authoriser, &peer, &none).await.map(drop),
+            ),
+            (
+                "signed_in_socket",
+                signed_in_socket(&authoriser, &peer, &none).await.map(drop),
+            ),
+        ] {
+            assert!(
+                matches!(refused, Err(Refused::DelegateScope)),
+                "{check}: {refused:?}"
+            );
+        }
+        assert_eq!(
+            Refused::DelegateScope.into_response().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let gate = Gate {
+            authoriser,
+            fleet: Fleet::default(),
+        };
+        let through = |method: Method, path: &'static str, headers: HeaderMap| {
+            let gate = &gate;
+            async move { passes(gate, &method, path, &headers, Some(peer)).await }
+        };
+        assert!(through(Method::GET, "/delegated", none.clone()).await.is_ok());
+        assert!(
+            through(Method::POST, "/delegated/threads", none.clone())
+                .await
+                .is_ok()
+        );
+        for (method, path) in [
+            (Method::GET, "/workspaces"),
+            (Method::GET, "/delegations"),
+            (Method::POST, "/passkey/code"),
+            (Method::GET, "/about/more"),
+        ] {
+            let refused = through(method.clone(), path, none.clone()).await;
+            assert!(
+                matches!(refused, Err(Refused::DelegateScope)),
+                "{method} {path}: {refused:?}"
+            );
+        }
+        let mut upgrade = HeaderMap::new();
+        upgrade.insert(axum::http::header::UPGRADE, "websocket".parse().expect("ASCII"));
+        let refused = through(Method::GET, "/delegated", upgrade).await;
+        assert!(matches!(refused, Err(Refused::DelegateScope)), "{refused:?}");
+    }
+
+    #[test]
+    fn a_delegate_may_use_the_delegated_routes_and_nothing_else() {
+        use axum::http::Method;
+
+        for (method, path) in [
+            (Method::GET, "/delegated"),
+            (Method::GET, "/delegated/threads"),
+            (Method::POST, "/delegated/threads"),
+            (Method::GET, "/delegated/threads/0a1b"),
+            (Method::POST, "/delegated/threads/0a1b/prompt"),
+            (Method::POST, "/delegated/threads/0a1b/stop"),
+            (Method::GET, "/delegated/threads/0a1b/wait"),
+        ] {
+            assert!(delegate_may(&method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::POST, "/delegated"),
+            (Method::DELETE, "/delegated/threads/0a1b"),
+            (Method::GET, "/delegated/threads/0a1b/prompt"),
+            (Method::POST, "/delegated/threads/0a1b/answer"),
+            (Method::POST, "/delegated/threads/0a1b/prompt/x"),
+            (Method::GET, "/delegations"),
+            (Method::DELETE, "/delegations/karigar"),
+            (Method::POST, "/delegations/approve/start"),
+            (Method::GET, "/delegatedx"),
+            (Method::GET, "/workspaces/web/chat"),
+            (Method::POST, "/mcp"),
+            (Method::POST, "/tasks"),
+            (Method::POST, "/join"),
+        ] {
+            assert!(!delegate_may(&method, path), "{method} {path}");
+        }
+    }
+
+    /// The dashboard and `join.sh` read the first sentence, and the second
+    /// says where a delegation comes from (ADR-0049 decision 14).
+    #[tokio::test]
+    async fn another_accounts_refusal_names_the_delegations_section() {
+        let refused = Refused::Account(Some("karigar".to_owned())).into_response();
+
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(refused.into_body(), 4096)
+            .await
+            .expect("in memory");
+        let said = String::from_utf8_lossy(&body);
+        assert!(said.contains("may only join itself"), "{said}");
+        assert!(said.contains("Settings, Delegations"), "{said}");
     }
 
     /// Decision 12: an agent token is an agent, and [`allowed`] refuses it.
@@ -5358,7 +5617,7 @@ mod tests {
         assert_eq!(direct.into_response().status(), StatusCode::FORBIDDEN);
 
         let karigar = authoriser
-            .judge(&Hop::Other("karigar".to_owned()), &HeaderMap::new(), true)
+            .judge(&Hop::Other("karigar".to_owned(), KARIGAR), &HeaderMap::new(), true)
             .await
             .expect_err("another account on the socket");
         assert!(matches!(karigar, Refused::Account(Some(_))), "{karigar:?}");
@@ -5711,21 +5970,21 @@ mod tests {
         };
 
         assert_eq!(
-            classify("alice".to_owned(), Gid::from_raw(1000), Some(&group)),
+            classify("alice".to_owned(), 1000, Gid::from_raw(1000), Some(&group)),
             Hop::Owner
         );
         assert_eq!(
-            classify("yantra".to_owned(), Gid::from_raw(900), Some(&group)),
+            classify("yantra".to_owned(), 900, Gid::from_raw(900), Some(&group)),
             Hop::Owner,
             "a primary gid is membership too"
         );
         assert_eq!(
-            classify("karigar".to_owned(), Gid::from_raw(1001), Some(&group)),
-            Hop::Other("karigar".to_owned())
+            classify("karigar".to_owned(), KARIGAR, Gid::from_raw(1001), Some(&group)),
+            Hop::Other("karigar".to_owned(), KARIGAR)
         );
         assert_eq!(
-            classify("karigar".to_owned(), Gid::from_raw(900), None),
-            Hop::Other("karigar".to_owned()),
+            classify("karigar".to_owned(), KARIGAR, Gid::from_raw(900), None),
+            Hop::Other("karigar".to_owned(), KARIGAR),
             "no group, no members"
         );
     }
@@ -5738,7 +5997,7 @@ mod tests {
 
         let other = authoriser
             .caller_address(
-                &Hop::Other("karigar".to_owned()),
+                &Hop::Other("karigar".to_owned(), KARIGAR),
                 &forwarded(&["100.64.0.2"]),
                 true,
             )
@@ -5757,7 +6016,7 @@ mod tests {
     /// and as nobody else.
     #[test]
     fn another_account_may_join_only_itself() {
-        let karigar = || Hop::Other("karigar".to_owned());
+        let karigar = || Hop::Other("karigar".to_owned(), KARIGAR);
 
         assert_eq!(admit(karigar(), None), Hop::Owner, "GET /join");
         assert_eq!(admit(karigar(), Some("karigar")), Hop::Owner);

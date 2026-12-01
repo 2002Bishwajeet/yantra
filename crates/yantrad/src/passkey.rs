@@ -1378,6 +1378,7 @@ async fn owner<I: Inventory>(
         Who::Owner(_, session) => Ok(session),
         Who::Reader(_) => Err(Refused::ReadOnly),
         Who::Agent { .. } => Err(Refused::AgentScope),
+        Who::Delegate { .. } => Err(Refused::DelegateScope),
     }
 }
 
