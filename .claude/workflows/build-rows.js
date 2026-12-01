@@ -35,8 +35,10 @@ const BUILDER = {
   web: { model: 'sonnet', effort: 'medium' },
   docs: { model: 'sonnet', effort: 'low' },
 }
-// Owner, 2026-11-12: Fable takes the difficult and the security-sensitive work, at the effort it needs.
+// Owner, 2026-12-01 (Y-860): Fable is an advisor only, used when needed: it gives a security row its first review.
+// Opus at high effort plans, builds and fixes the hard and the security rows.
 const FABLE = { model: 'fable', effort: 'high' }
+const HARD = { model: 'opus', effort: 'high' }
 const risky = (row) => row.risk === 'security' || row.risk === 'hard'
 
 const branchOf = (row) => `${row.id.toLowerCase()}-auto`
@@ -57,6 +59,7 @@ Rules for this run (CLAUDE.md §B7, the build loop):
 - Run every local cargo, npm, npx, just or podman command through \`~/.claude/bin/heavy\` (for example \`~/.claude/bin/heavy cargo nextest run -p yantrad foo\`). It is a machine-wide lock that other projects' agents on this laptop share, so two heavy commands never run at once and the laptop does not run out of memory. It waits for the lock by itself; do not kill a waiting command.
 - Do not create or change anything under docs/adr/, and do not add or change an invariant in a crate tracker. If the row needs either, stop and say so.
 - Commit messages are "Y-NNN: <what changed>" and carry no AI attribution of any kind.
+- Read only what the task needs (Y-860): every tool call re-reads your whole context. Find a tracker row with grep, never read tracker.md, docs/session-log.md or a file over 800 lines whole, and read a large file by line range after a grep.
 - Never run the podman suite, \`just check\`, or Playwright in any form (\`just web-e2e\`, \`npm run e2e\`, \`npx playwright test\`). CI runs them on the PR. Rows run in parallel, and parallel local suites run the box out of memory. The one exception: when your gate includes \`just web-e2e\`, a fix agent may run \`~/.claude/bin/heavy just web-e2e --update-snapshots=changed <spec>...\` to regenerate a baseline that its change was meant to alter, and commits the new images. Name only the spec files whose screenshots the change alters. Never run it without a spec argument, and never run the whole suite: CI runs the whole suite. Never regenerate a baseline on the host: its fonts differ. You may run \`just fmt-check\`, \`just lint\`, \`cargo nextest run -p <crate>\` without YANTRA_REQUIRE_PODMAN, and the web lint and unit tests.
 - Web code: load the skills vercel-react-best-practices, tanstack-router-best-practices, tanstack-query-best-practices, playwright-best-practices, accessibility, mobile-native, m3-expressive and emil-design-eng before you write any. A screen is designed, not dumped: build it from the web/src/m3 kit with M3 Expressive type, shape, colour and spacing; show what needs the owner first and hide what passed; never show raw probe output or a monospace wall where a designed row fits. Every screen you touch must feel native on a phone: check it at 390 px with touch, safe areas and no hover-only control. Errors are typed and every error path is tested.`
 
@@ -289,7 +292,7 @@ ${FLAKY}`,
 }
 
 async function fix(row, wt, what, escalate = false) {
-  const b = escalate || risky(row) ? FABLE : BUILDER[row.kind]
+  const b = escalate || risky(row) ? HARD : BUILDER[row.kind]
   return agent(
     `Fix ${row.id} in ${wt}. ${what}
 When CI failed, find the run with \`gh pr checks ${branchOf(row)}\` and read its failed job log with \`gh run view <run-id> --log-failed\`. Find the cause before you change code. Commit the fix and do not push: the next gate pushes it and CI tests it. Run only the fast local checks. ${CLEANUP}${RULES(wt)}`,
@@ -388,12 +391,12 @@ async function runRow(row, built = () => {}) {
 If ${branch} has commits ahead of origin/main, read them (git log -p origin/main..HEAD) and plan from where they stop.
 Then plan ${row.id} ("${row.title}") in ${wt}. Read the row in tracker.md, the CLAUDE.md, tracker.md and llms.txt of each crate it touches, and the code.${retried}
 Write a short plan and the checks that prove the row's done condition. Set park=true if the row needs something CLAUDE.md §B7 excludes.${RULES(wt)}`,
-    { label: `plan:${row.id}`, phase: 'Build', schema: PLAN_SCHEMA, ...(risky(row) ? FABLE : { model: 'opus', effort: row.kind === 'rust-transport' ? 'high' : 'medium' }) },
+    { label: `plan:${row.id}`, phase: 'Build', schema: PLAN_SCHEMA, ...(risky(row) ? HARD : { model: 'opus', effort: row.kind === 'rust-transport' ? 'high' : 'medium' }) },
   )
   if (!plan) return park('the planner died')
   if (plan.park) return park(plan.parkReason || 'the planner parked it')
 
-  const b = risky(row) ? FABLE : BUILDER[row.kind]
+  const b = risky(row) ? HARD : BUILDER[row.kind]
   await agent(
     `Build ${row.id} ("${row.title}") in ${wt} to this plan:\n${plan.plan}\n
 Write the tests that prove the done condition first, then the code. Run the fast checks yourself. Before you commit, load the simplify skill and apply it to git diff origin/main...HEAD, so the reviewer reads the final code. Commit.${RULES(wt)}`,
@@ -427,7 +430,7 @@ ${REVIEW_RULE}`,
       `Re-check the change for ${row.id} in ${wt}. You did not write it. An earlier review blocked it on:\n${issues}\n
 Read the fix (git diff ${base}..HEAD) and the code each point names. For each point, decide if the fix resolves it. Also report any new defect the fix brings in. Do not review the rest of the change again.${shown(w)}
 ${REVIEW_RULE}`,
-      { label: `review:${row.id}:${fixes + 1}`, phase: 'Review', schema: REVIEW_SCHEMA, ...(row.risk === 'security' ? FABLE : { model: 'opus', effort: 'medium' }) },
+      { label: `review:${row.id}:${fixes + 1}`, phase: 'Review', schema: REVIEW_SCHEMA, model: 'opus', effort: 'medium' },
     )
   }
   if (!r) return park('the reviewer died')

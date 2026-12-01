@@ -355,7 +355,8 @@ start it with the `build-rows` workflow and `args.today`. It writes a report to
   there through the dashboard (owner, 2026-11-04, Y-637).
 - **Subagents follow the owner's model rule.** Opus plans, reviews and builds Rust; Sonnet builds
   web and docs, runs the gate, simplifies and ships. Owner, 2026-10-05: use Opus only where it
-  matters, and at high effort only to review and to plan transport work. **Fable takes the
-  difficult and the security work** (owner, 2026-11-12): it plans, builds and fixes a row that
-  triage marks `hard` or `security`, reviews a `security` row, takes a row's second review fix,
-  and runs security audits. It never runs the gate, the walk or the ship.
+  matters, and at high effort only to review and to plan transport work. **Fable is an advisor,
+  used only when needed** (owner, 2026-12-01, Y-860; it replaces the 2026-11-12 rule): it gives a
+  `security` row its first review and runs a security audit the owner asks for. Opus at high effort
+  plans, builds and fixes the `hard` and `security` rows and takes a second review fix. Agents read
+  only what a task needs: every tool call re-reads the whole context.
