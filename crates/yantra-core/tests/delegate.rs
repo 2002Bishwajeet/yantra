@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use common::{SshFixture, USER};
 use yantra_core::acp::Harness;
-use yantra_core::delegate::{Error, State, Task};
+use yantra_core::delegate::{Error, State, Task, workspace_on};
 use yantra_core::ssh::{Exec, Machine, Ssh};
+use yantra_core::workspace::Workspace;
 
 /// opencode's first start fetches its plugins.
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -171,6 +172,59 @@ async fn a_task_works_in_its_own_worktree_and_leaves_nothing_when_removed() -> R
     left_nothing(&fixture, &worktree)?;
 
     drop(missing);
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Y-849: git on the machine says which workspace holds a repository, so the
+/// spelling of the path does not matter.
+#[tokio::test]
+async fn a_workspace_is_found_by_its_repository_however_the_path_is_spelled() -> Result<()> {
+    let Some(fixture) = SshFixture::start()? else {
+        return Ok(());
+    };
+    let dir = state_dir("wsp")?;
+    let ssh = ssh_to(&fixture, &dir)?;
+    let made = ssh
+        .exec(
+            "for r in site api other; do mkdir -p ~/src/$r/docs \
+             && git -C ~/src/$r init -q || exit 1; done; mkdir -p ~/plain",
+        )
+        .await?;
+    assert!(made.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let workspace = |name: &str, repo: &str| Workspace {
+        name: name.to_owned(),
+        machine: "fixture".to_owned(),
+        repo: repo.into(),
+        startup: None,
+    };
+    let all = [
+        workspace("web", "~/src/site"),
+        workspace("docs", "/home/yantra/src/site/docs"),
+        workspace("api", "/home/yantra/src/api"),
+        workspace("gone", "~/src/gone"),
+    ];
+
+    for repo in [
+        "~/src/site",
+        "/home/yantra/src/site",
+        "~/src/site/docs",
+        "/home/yantra/src/site/docs",
+    ] {
+        let found = within("the lookup", workspace_on(&ssh, repo, &all)).await?;
+        assert_eq!(found.as_deref(), Some("docs"), "{repo}: the first by name");
+    }
+    let found = within("the lookup", workspace_on(&ssh, "~/src/api/docs", &all)).await?;
+    assert_eq!(found.as_deref(), Some("api"));
+    let found = within("the lookup", workspace_on(&ssh, "~/src/other", &all)).await?;
+    assert_eq!(found, None, "a repository no workspace is on");
+    let refused = workspace_on(&ssh, "~/plain", &all).await;
+    assert!(
+        matches!(&refused, Err(Error::NotARepo { repo }) if repo == "~/plain"),
+        "{refused:?}"
+    );
+
+    drop(fixture);
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

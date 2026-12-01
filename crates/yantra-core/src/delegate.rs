@@ -19,6 +19,7 @@ use crate::chat::{self, Event};
 use crate::clone::destination;
 use crate::ssh::{self, Exec, Ssh};
 use crate::tmux::sq;
+use crate::workspace::Workspace;
 
 /// How long `stop` lets a cancelled turn end by itself before it cuts it off.
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -431,12 +432,64 @@ pub(crate) fn branch(id: &str) -> String {
     format!("yantra/{id}")
 }
 
-pub(crate) async fn prepare<E: Exec>(exec: &E, repo: &str, id: &str) -> Result<Place, Error> {
-    if !(repo.starts_with('/') || repo.starts_with("~/")) {
-        return Err(Error::RepoPath {
+fn rooted(repo: &str) -> Result<(), Error> {
+    if repo.starts_with('/') || repo.starts_with("~/") {
+        Ok(())
+    } else {
+        Err(Error::RepoPath {
+            repo: repo.to_owned(),
+        })
+    }
+}
+
+/// Prints the place in `workspaces` of the first whose repository has the top
+/// level `repo` has, and nothing when none has it.
+fn workspace_command(repo: &str, workspaces: &[&Workspace]) -> String {
+    let mut command = format!(
+        "top=$(git -C {} rev-parse --show-toplevel 2>/dev/null) || exit {NOT_A_REPO}\n",
+        destination(repo)
+    );
+    for (at, workspace) in workspaces.iter().enumerate() {
+        command.push_str(&format!(
+            "[ \"$(git -C {} rev-parse --show-toplevel 2>/dev/null)\" = \"$top\" ] \
+             && {{ echo {at}; exit 0; }}\n",
+            destination(&workspace.repo.to_string_lossy())
+        ));
+    }
+    command.push_str("exit 0");
+    command
+}
+
+/// The workspace among `workspaces` whose repository is the one `repo` is in,
+/// and the first by name when two are. Git compares the top levels on the
+/// machine in one round trip, so `~/x`, an absolute path and a directory
+/// inside the repository all match. The caller gives the workspaces of one
+/// machine, and `exec` reaches it.
+pub async fn workspace_on<E: Exec>(
+    exec: &E,
+    repo: &str,
+    workspaces: &[Workspace],
+) -> Result<Option<String>, Error> {
+    rooted(repo)?;
+    let mut workspaces: Vec<&Workspace> = workspaces.iter().collect();
+    workspaces.sort_by(|a, b| a.name.cmp(&b.name));
+    let out = exec.exec(&workspace_command(repo, &workspaces)).await?;
+    if out.status == NOT_A_REPO {
+        return Err(Error::NotARepo {
             repo: repo.to_owned(),
         });
     }
+    let found = String::from_utf8_lossy(&out.stdout);
+    Ok(found
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|at| workspaces.get(at))
+        .map(|workspace| workspace.name.clone()))
+}
+
+pub(crate) async fn prepare<E: Exec>(exec: &E, repo: &str, id: &str) -> Result<Place, Error> {
+    rooted(repo)?;
     let out = exec.exec(&worktree_command(repo, id)).await?;
     if out.status == NOT_A_REPO {
         return Err(Error::NotARepo {
@@ -474,11 +527,7 @@ pub(crate) fn removal(place: &Place) -> String {
 
 /// Diffs the working tree against `base`, so committed and uncommitted work
 /// both count, in one round trip: the shortstat, a NUL, then the paths.
-pub(crate) async fn summarise<E: Exec>(
-    exec: &E,
-    worktree: &str,
-    base: &str,
-) -> Result<Summary, Error> {
+pub async fn summarise<E: Exec>(exec: &E, worktree: &str, base: &str) -> Result<Summary, Error> {
     let (worktree, base) = (sq(worktree), sq(base));
     let out = exec
         .exec(&format!(
@@ -1174,8 +1223,62 @@ mod tests {
         assert_eq!(count(&gone), 1);
     }
 
+    fn workspace(name: &str, repo: &str) -> Workspace {
+        Workspace {
+            name: name.to_owned(),
+            machine: "pi".to_owned(),
+            repo: repo.into(),
+            startup: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_on_names_the_first_match_by_name_in_one_round_trip() {
+        let all = [workspace("web", "~/src/site"), workspace("api", "/srv/api")];
+        let second = scripted(vec![out(0, "1\n", "")]);
+        assert_eq!(
+            workspace_on(&second, "~/src/site/docs", &all)
+                .await
+                .expect("asked"),
+            Some("web".to_owned()),
+            "the answer counts in name order"
+        );
+        assert_eq!(count(&second), 1, "one round trip");
+
+        let none = scripted(vec![out(0, "", "")]);
+        assert_eq!(
+            workspace_on(&none, "/srv/other", &all)
+                .await
+                .expect("asked"),
+            None
+        );
+
+        let not = scripted(vec![out(NOT_A_REPO, "", "")]);
+        assert!(matches!(
+            workspace_on(&not, "/tmp", &all).await,
+            Err(Error::NotARepo { repo }) if repo == "/tmp"
+        ));
+
+        let machine = scripted(vec![]);
+        assert!(matches!(
+            workspace_on(&machine, "repo", &all).await,
+            Err(Error::RepoPath { repo }) if repo == "repo"
+        ));
+        assert_eq!(count(&machine), 0, "a relative path reached the machine");
+    }
+
     #[test]
     fn every_path_reaches_the_shell_quoted() {
+        let (api, web) = (workspace("api", "/srv/it's"), workspace("web", "~/src/r"));
+        assert_eq!(
+            workspace_command("~/a b", &[&api, &web]),
+            "top=$(git -C \"$HOME\"/'a b' rev-parse --show-toplevel 2>/dev/null) || exit 3\n\
+             [ \"$(git -C '/srv/it'\\''s' rev-parse --show-toplevel 2>/dev/null)\" = \"$top\" ] \
+             && { echo 0; exit 0; }\n\
+             [ \"$(git -C \"$HOME\"/'src/r' rev-parse --show-toplevel 2>/dev/null)\" = \"$top\" ] \
+             && { echo 1; exit 0; }\n\
+             exit 0"
+        );
         let made = worktree_command("/srv/it's; id", "ab12cd34");
         assert!(
             made.contains(r"git -C '/srv/it'\''s; id' rev-parse"),

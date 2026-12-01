@@ -4,17 +4,24 @@
 //! **The tasks live in this daemon's memory**, so a restart forgets them and
 //! leaves their worktrees on the machines (decision 7).
 //!
+//! **A Claude task is a Chat thread** (Y-849). Claude stays on the ADR-0026
+//! bridge (decision 1), so its task is a thread in the workspace on the
+//! repository: the Chat's worktree, keeper, checkpoints and permission
+//! requests, which the owner answers in Chat. Only the owner starts one. The
+//! task keeps what it last saw of the thread, so it outlives the keeper.
+//!
 //! **No `GET` here awaits ssh** ([ADR-0019]), because the main agent polls
 //! them. A task takes its diff summary itself when its turn ends, and again on
 //! `stop`. The wait awaits that in memory, and ends when the daemon begins to
 //! shut down. Starting, stopping and removing await ssh, because each is a
-//! write that a caller sends once. A steer only queues the prompt in memory.
+//! write that a caller sends once. A steer only queues the prompt in memory,
+//! except that a Claude task with no keeper left starts one.
 //!
 //! [ADR-0019]: ../../../docs/adr/0019-a-probe-that-asks-a-machine-is-a-post.md
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Path, RawQuery, State};
@@ -22,21 +29,264 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use tokio::sync::watch;
-use yantra_core::acp::Harness;
-use yantra_core::delegate::{self, Progress, Task};
+use tokio::task::JoinHandle;
+use yantra_core::chat::TurnState;
+use yantra_core::commit;
+use yantra_core::delegate::{self, Place, Progress, Task};
 use yantra_core::install;
 use yantra_core::inventory::Inventory;
-use yantra_core::ssh::{self, Machine, Ssh};
-use yantra_core::workspace;
+use yantra_core::ssh::{self, Exec, Machine, Ssh};
+use yantra_core::thread;
+use yantra_core::workspace::{self, Workspace};
 
-use crate::write::{Authoriser, Peer, Refused, Who, chain, identify};
+use crate::chat;
+use crate::store::Store;
+use crate::write::{Authoriser, Peer, Refused, Who, chain, identify, refuse_commit, remove_thread};
+
+/// How long `stop` and `DELETE` let a cancelled Claude turn end and keep its
+/// checkpoint. The keeper kills a turn that ignores the cancel for 10 s.
+const STOP_WITHIN: Duration = Duration::from_secs(30);
 
 struct Entry {
     machine: String,
     harness: &'static str,
-    task: Arc<Task>,
+    work: Work,
     /// The workspace of the agent token that started it, if one did.
     workspace: Option<String>,
+}
+
+enum Work {
+    Acp(Arc<Task>),
+    Claude(Box<ClaudeTask>),
+}
+
+impl Entry {
+    fn place(&self) -> &Place {
+        match &self.work {
+            Work::Acp(task) => task.place(),
+            Work::Claude(task) => &task.place,
+        }
+    }
+
+    fn progress(&self) -> Progress {
+        match &self.work {
+            Work::Acp(task) => task.progress(),
+            Work::Claude(task) => task.progress(),
+        }
+    }
+}
+
+/// A Chat thread the daemon started for a task, and what the task last saw of
+/// it. The keeper leaves the registry when it closes, so the task reads the
+/// thread's state from [`Seen`] and never from a keeper that may be gone.
+struct ClaudeTask {
+    /// The workspace the thread is in.
+    workspace: String,
+    /// The thread's place. Its id is `chat/<workspace>/<task id>`.
+    place: Place,
+    ssh: Ssh,
+    chats: chat::Registry,
+    seen: Arc<Seen>,
+    follower: JoinHandle<()>,
+}
+
+struct Seen {
+    progress: Mutex<Progress>,
+    /// True while the thread's last turn has ended and its summary is taken.
+    settled: watch::Sender<bool>,
+}
+
+impl Seen {
+    /// A task whose first turn runs.
+    fn running_now() -> Self {
+        Self {
+            progress: Mutex::new(Progress {
+                state: delegate::State::Running,
+                last_message: None,
+                summary: None,
+                steer_dropped: false,
+            }),
+            settled: watch::Sender::new(false),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Progress> {
+        self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn running(&self) {
+        self.lock().state = delegate::State::Running;
+        self.settled.send_replace(false);
+    }
+
+    /// Takes the worktree's summary, and settles unless a turn began meanwhile.
+    async fn summarise<E: Exec>(&self, machine: &E, place: &Place) {
+        let summary = delegate::summarise(machine, &place.worktree, &place.base).await;
+        let mut progress = self.lock();
+        match summary {
+            Ok(summary) => progress.summary = Some(summary),
+            Err(error) => tracing::warn!(
+                "task {} has no fresh summary: {}",
+                thread::name(place),
+                chain(&error)
+            ),
+        }
+        if progress.state.is_terminal() {
+            self.settled.send_replace(true);
+        }
+    }
+}
+
+impl Drop for ClaudeTask {
+    fn drop(&mut self) {
+        self.follower.abort();
+    }
+}
+
+impl ClaudeTask {
+    /// The task of the thread at `place`, whose first turn has started.
+    fn new(chats: chat::Registry, ssh: Ssh, workspace: String, place: Place) -> Self {
+        let seen = Arc::new(Seen::running_now());
+        let follower = tokio::spawn(follow(
+            Arc::clone(&seen),
+            chats.clone(),
+            ssh.clone(),
+            workspace.clone(),
+            place.clone(),
+        ));
+        Self {
+            workspace,
+            place,
+            ssh,
+            chats,
+            seen,
+            follower,
+        }
+    }
+
+    fn thread(&self) -> &str {
+        thread::name(&self.place)
+    }
+
+    fn progress(&self) -> Progress {
+        let mut progress = self.seen.lock().clone();
+        // The keeper holds the running turn's text, and no change is told for each word.
+        if !progress.state.is_terminal()
+            && let Some(turn) = self.chats.turn(&self.workspace, self.thread())
+        {
+            progress.last_message = turn.said;
+        }
+        progress
+    }
+
+    async fn wait(&self, limit: Duration) -> bool {
+        let mut settled = self.seen.settled.subscribe();
+        tokio::time::timeout(limit, settled.wait_for(|settled| *settled))
+            .await
+            .is_ok_and(|waited| waited.is_ok())
+    }
+
+    /// Cancels the running turn and waits for the follower to take its
+    /// summary. A task with no turn to cancel ends where it is and takes a
+    /// fresh summary, as an ACP task's `stop` does.
+    async fn stop(&self) {
+        if !*self.seen.settled.borrow() && self.chats.cancel(&self.workspace, self.thread()) {
+            if !self.wait(STOP_WITHIN).await {
+                tracing::warn!("task {} has not ended yet", self.thread());
+            }
+            return;
+        }
+        {
+            let mut progress = self.seen.lock();
+            if !progress.state.is_terminal() {
+                progress.state = delegate::State::Cancelled;
+            }
+        }
+        self.seen.summarise(&self.ssh, &self.place).await;
+    }
+
+    async fn steer(&self, prompt: String) -> Result<(), Refused> {
+        chat::steer_task(
+            self.chats.clone(),
+            &self.workspace,
+            self.place.clone(),
+            prompt,
+        )
+        .await?;
+        // The turn runs or is held now, so a wait must not answer with the last one.
+        self.seen.running();
+        Ok(())
+    }
+
+    /// Cancels the turn, then removes the thread as `chat rm` does. A thread
+    /// the owner already removed in Chat is removed.
+    async fn remove(&self, store: Option<&Store>) -> Result<(), Refused> {
+        self.chats.cancel(&self.workspace, self.thread());
+        let deadline = tokio::time::Instant::now() + STOP_WITHIN;
+        while self.chats.occupied(&self.place.id) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Refused::Verb {
+                    status: StatusCode::CONFLICT,
+                    said: "the task's turn has not ended yet; remove the task again".to_owned(),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        match remove_thread(store, &self.workspace, self.thread()).await {
+            Ok(()) | Err(commit::Failed::NoThread { .. }) => Ok(()),
+            Err(error) => Err(refuse_commit(error)),
+        }
+    }
+}
+
+/// How a turn ended, as a task's state.
+fn ended(state: TurnState, message: Option<&String>) -> delegate::State {
+    match state {
+        TurnState::Completed => delegate::State::Completed,
+        TurnState::Cancelled => delegate::State::Cancelled,
+        TurnState::Failed => delegate::State::Failed(
+            message.map_or_else(|| "the turn failed".to_owned(), String::clone),
+        ),
+    }
+}
+
+/// Keeps `seen` in step with the thread for as long as its task lives: a turn
+/// that runs or is held makes it `running`, and a turn's end gives its state,
+/// its last message and the worktree's summary. A later turn in the thread, a
+/// steer's or one the owner types in Chat, makes it `running` again. It asks
+/// `machine` for its git, so a test can script it.
+async fn follow<E: Exec + Send + Sync + 'static>(
+    seen: Arc<Seen>,
+    chats: chat::Registry,
+    machine: E,
+    workspace: String,
+    place: Place,
+) {
+    let mut changed = chats.changed();
+    // The turn the task last settled on, so a keeper that stays idle does not settle it again.
+    let mut last = None;
+    loop {
+        changed.borrow_and_update();
+        match chats.turn(&workspace, thread::name(&place)) {
+            Some(turn) if turn.busy => seen.running(),
+            Some(turn) if last.as_ref() != Some(&turn) || !seen.lock().state.is_terminal() => {
+                if let Some((state, message)) = &turn.ended {
+                    {
+                        let mut progress = seen.lock();
+                        progress.state = ended(*state, message.as_ref());
+                        progress.last_message = turn.said.clone();
+                    }
+                    seen.summarise(&machine, &place).await;
+                    last = Some(turn);
+                }
+            }
+            // No keeper, or one whose last turn is already told: what was seen stands.
+            _ => {}
+        }
+        if changed.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 type Tasks = Arc<Mutex<BTreeMap<String, Arc<Entry>>>>;
@@ -44,6 +294,8 @@ type Tasks = Arc<Mutex<BTreeMap<String, Arc<Entry>>>>;
 type Locate = Arc<dyn Fn(&str) -> Option<Machine> + Send + Sync>;
 /// Turns a workspace's name into its machine's. A test names its own.
 type Home = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Every workspace that loads. A test names its own.
+type Workspaces = Arc<dyn Fn() -> Vec<Workspace> + Send + Sync>;
 
 #[derive(Clone)]
 struct Delegates<I> {
@@ -51,25 +303,43 @@ struct Delegates<I> {
     tasks: Tasks,
     locate: Locate,
     home: Home,
+    workspaces: Workspaces,
+    /// Where a Claude task's thread runs.
+    chats: chat::Registry,
+    store: Option<Store>,
     /// [`crate::heartbeat::Fleet::closing`].
     closing: watch::Sender<bool>,
 }
 
-pub fn router<I, S>(authoriser: Authoriser<I>, closing: watch::Sender<bool>) -> Router<S>
+pub fn router<I, S>(
+    authoriser: Authoriser<I>,
+    closing: watch::Sender<bool>,
+    chats: chat::Registry,
+    store: Option<Store>,
+) -> Router<S>
 where
     I: Inventory + Clone + Send + Sync + 'static,
     S: Clone + Send + Sync + 'static,
 {
-    let home: Home = Arc::new(|name| workspace::load(name).ok().map(|w| w.machine));
-    routes(authoriser, Arc::new(ssh::machine_at), home, closing)
+    routes(Delegates {
+        authoriser,
+        tasks: Tasks::default(),
+        locate: Arc::new(ssh::machine_at),
+        home: Arc::new(|name| workspace::load(name).ok().map(|w| w.machine)),
+        workspaces: Arc::new(|| match workspace::list() {
+            Ok(listing) => listing.workspaces,
+            Err(error) => {
+                tracing::warn!("tasks: the workspaces were not read: {}", chain(&error));
+                Vec::new()
+            }
+        }),
+        chats,
+        store,
+        closing,
+    })
 }
 
-fn routes<I, S>(
-    authoriser: Authoriser<I>,
-    locate: Locate,
-    home: Home,
-    closing: watch::Sender<bool>,
-) -> Router<S>
+fn routes<I, S>(state: Delegates<I>) -> Router<S>
 where
     I: Inventory + Clone + Send + Sync + 'static,
     S: Clone + Send + Sync + 'static,
@@ -80,13 +350,7 @@ where
         .route("/tasks/{id}/stop", post(stop::<I>))
         .route("/tasks/{id}/steer", post(steer::<I>))
         .route("/tasks/{id}/wait", get(wait::<I>))
-        .with_state(Delegates {
-            authoriser,
-            tasks: Tasks::default(),
-            locate,
-            home,
-            closing,
-        })
+        .with_state(state)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -113,6 +377,9 @@ struct Started {
     repo: String,
     worktree: String,
     branch: String,
+    /// The workspace whose Chat shows a Claude task's thread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -158,7 +425,7 @@ struct Removed {
 }
 
 fn started(id: &str, entry: &Entry) -> Started {
-    let place = entry.task.place();
+    let place = entry.place();
     Started {
         id: id.to_owned(),
         machine: entry.machine.clone(),
@@ -166,6 +433,10 @@ fn started(id: &str, entry: &Entry) -> Started {
         repo: place.repo.clone(),
         worktree: place.worktree.clone(),
         branch: place.branch.clone(),
+        workspace: match &entry.work {
+            Work::Acp(_) => None,
+            Work::Claude(task) => Some(task.workspace.clone()),
+        },
     }
 }
 
@@ -180,7 +451,7 @@ fn state(progress: &Progress) -> (&'static str, Option<String>) {
 }
 
 fn read_out(id: &str, entry: &Entry) -> Read {
-    let progress = entry.task.progress();
+    let progress = entry.progress();
     let (state, error) = state(&progress);
     Read {
         task: started(id, entry),
@@ -268,6 +539,12 @@ fn refused(error: &delegate::Error) -> Refused {
     }
 }
 
+/// Why a Chat turn's token starts no Claude task. Its Claude turn could start
+/// more Claude threads with no count limit (ADR-0040 finding 5), and no ADR
+/// says which permission mode a token's task runs in.
+const OWNER_ONLY: &str = "an agent token starts no Claude task: only the owner starts one. \
+                          Start it with codex, gemini, grok or opencode";
+
 async fn start<I: Inventory + Clone + Send + Sync + 'static>(
     State(state): State<Delegates<I>>,
     ConnectInfo(from): ConnectInfo<Peer>,
@@ -282,8 +559,12 @@ async fn start<I: Inventory + Clone + Send + Sync + 'static>(
     {
         return Err(Refused::AgentScope);
     }
-    let harness: Harness = asked.harness.parse().map_err(bad)?;
-    let harness_name = harness.name();
+    let harness = chat::harness_named(&asked.harness).map_err(bad)?;
+    let candidates = match harness {
+        Some(_) => Vec::new(),
+        None => claude_workspaces(&state, scope.as_deref(), &asked)?,
+    };
+    let harness_name = chat::name_of(harness);
     let machine = (state.locate)(&asked.machine).ok_or_else(|| Refused::Verb {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         said: "this daemon has no directory for its ssh sockets".to_owned(),
@@ -293,14 +574,37 @@ async fn start<I: Inventory + Clone + Send + Sync + 'static>(
 
     // Spawned, so a caller that hangs up mid-prepare still leaves a task that
     // `DELETE` can find, rather than a worktree no task records.
-    let tasks = Arc::clone(&state.tasks);
+    let (tasks, chats) = (Arc::clone(&state.tasks), state.chats.clone());
     let recorded = tokio::spawn(async move {
-        let task = Task::start(ssh, harness, &asked.repo, &asked.prompt).await?;
-        let id = task.place().id.clone();
+        let (id, work) = match harness {
+            Some(harness) => {
+                let task = Task::start(ssh, harness, &asked.repo, &asked.prompt)
+                    .await
+                    .map_err(|error| refused(&error))?;
+                (task.place().id.clone(), Work::Acp(Arc::new(task)))
+            }
+            None => {
+                let workspace = delegate::workspace_on(&ssh, &asked.repo, &candidates)
+                    .await
+                    .map_err(|error| refused(&error))?
+                    .ok_or_else(|| no_workspace(&asked))?;
+                let place = chat::start_task(chats.clone(), &workspace, asked.prompt)
+                    .await
+                    .map_err(|said| Refused::Verb {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        said,
+                    })?;
+                let id = thread::name(&place).to_owned();
+                (
+                    id,
+                    Work::Claude(Box::new(ClaudeTask::new(chats, ssh, workspace, place))),
+                )
+            }
+        };
         let entry = Arc::new(Entry {
             machine: asked.machine,
             harness: harness_name,
-            task: Arc::new(task),
+            work,
             workspace: scope,
         });
         let answer = started(&id, &entry);
@@ -308,15 +612,47 @@ async fn start<I: Inventory + Clone + Send + Sync + 'static>(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, entry);
-        Ok::<_, delegate::Error>(answer)
+        Ok::<_, Refused>(answer)
     })
     .await
     .map_err(|error| Refused::Verb {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         said: format!("starting the task failed: {error}"),
     })?;
-    let answer = recorded.map_err(|error| refused(&error))?;
-    Ok((StatusCode::CREATED, Json(answer)))
+    Ok((StatusCode::CREATED, Json(recorded?)))
+}
+
+/// The workspaces a Claude task on the asked machine may run in, or the
+/// refusal that asks no machine: an agent token, or a machine with none.
+fn claude_workspaces<I>(
+    state: &Delegates<I>,
+    scope: Option<&str>,
+    asked: &Start,
+) -> Result<Vec<Workspace>, Refused> {
+    if scope.is_some() {
+        return Err(Refused::Verb {
+            status: StatusCode::FORBIDDEN,
+            said: OWNER_ONLY.to_owned(),
+        });
+    }
+    let on_machine: Vec<Workspace> = (state.workspaces)()
+        .into_iter()
+        .filter(|workspace| workspace.machine == asked.machine)
+        .collect();
+    if on_machine.is_empty() {
+        return Err(no_workspace(asked));
+    }
+    Ok(on_machine)
+}
+
+/// A Claude task is a Chat thread, and a thread needs a workspace. The daemon
+/// makes none, so the refusal names the fix.
+fn no_workspace(asked: &Start) -> Refused {
+    bad(format!(
+        "no workspace on `{}` is on the repository of `{}`, and a Claude task runs as a Chat \
+         thread of one. Make a workspace for that repository, then start the task again",
+        asked.machine, asked.repo
+    ))
 }
 
 async fn list<I: Inventory + Clone + Send + Sync + 'static>(
@@ -332,7 +668,7 @@ async fn list<I: Inventory + Clone + Send + Sync + 'static>(
             .filter(|(_, entry)| scope.is_none() || entry.workspace == scope)
             .map(|(id, entry)| Listed {
                 task: started(id, entry),
-                state: self::state(&entry.task.progress()).0,
+                state: self::state(&entry.progress()).0,
             })
             .collect(),
     ))
@@ -358,8 +694,13 @@ async fn stop<I: Inventory + Clone + Send + Sync + 'static>(
     let (node, scope) = scoped(&state, &from, &headers).await?;
     let entry = find(&state.tasks, &id, scope.as_deref())?;
     tracing::info!("stop task {id} for {node}");
-    if let Err(error) = entry.task.stop().await {
-        tracing::warn!("task {id} has no fresh summary: {}", chain(&error));
+    match &entry.work {
+        Work::Acp(task) => {
+            if let Err(error) = task.stop().await {
+                tracing::warn!("task {id} has no fresh summary: {}", chain(&error));
+            }
+        }
+        Work::Claude(task) => task.stop().await,
     }
     Ok(Json(read_out(&id, &entry)))
 }
@@ -377,10 +718,10 @@ async fn steer<I: Inventory + Clone + Send + Sync + 'static>(
     }
     let entry = find(&state.tasks, &id, scope.as_deref())?;
     tracing::info!("steer task {id} for {node}");
-    entry
-        .task
-        .steer(&asked.prompt)
-        .map_err(|error| refused(&error))?;
+    match &entry.work {
+        Work::Acp(task) => task.steer(&asked.prompt).map_err(|error| refused(&error))?,
+        Work::Claude(task) => task.steer(asked.prompt).await?,
+    }
     Ok(Json(read_out(&id, &entry)))
 }
 
@@ -394,7 +735,13 @@ async fn wait<I: Inventory + Clone + Send + Sync + 'static>(
     let scope = seen(&state, &from, &headers).await?;
     let limit = limit(query.as_deref()).map_err(bad)?;
     let entry = find(&state.tasks, &id, scope.as_deref())?;
-    let settled = until_closing(&state.closing, entry.task.wait(limit))
+    let waited = async {
+        match &entry.work {
+            Work::Acp(task) => task.wait(limit).await,
+            Work::Claude(task) => task.wait(limit).await,
+        }
+    };
+    let settled = until_closing(&state.closing, waited)
         .await
         .ok_or_else(|| Refused::Verb {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -453,7 +800,10 @@ async fn remove<I: Inventory + Clone + Send + Sync + 'static>(
     let entry = find(&state.tasks, &id, scope.as_deref())?;
     tracing::info!("remove task {id} for {node}");
     // Kept on failure, so the caller can try the removal again.
-    entry.task.remove().await.map_err(|error| refused(&error))?;
+    match &entry.work {
+        Work::Acp(task) => task.remove().await.map_err(|error| refused(&error))?,
+        Work::Claude(task) => task.remove(state.store.as_ref()).await?,
+    }
     state
         .tasks
         .lock()
@@ -496,6 +846,15 @@ mod tests {
 
     /// `home` names each workspace's machine, as `workspace.toml` would.
     fn app_with(locate: Locate, passkeys: crate::passkey::Passkeys, home: Home) -> Router {
+        routes(delegates(locate, passkeys, home))
+    }
+
+    /// The routes' state, with no workspace and no task. A test adds its own.
+    fn delegates(
+        locate: Locate,
+        passkeys: crate::passkey::Passkeys,
+        home: Home,
+    ) -> Delegates<Fake> {
         let caller = Caller {
             node: "nSOME000000011CNTRL".to_owned(),
             user: ME,
@@ -507,12 +866,16 @@ mod tests {
             callers: [(IpAddr::from(MINE), caller)].into_iter().collect(),
             owner: ME,
         };
-        routes(
-            Authoriser::new(fake, &[], std::path::Path::new("yantrad.sock"), passkeys),
+        Delegates {
+            authoriser: Authoriser::new(fake, &[], std::path::Path::new("yantrad.sock"), passkeys),
+            tasks: Tasks::default(),
             locate,
             home,
-            watch::Sender::new(false),
-        )
+            workspaces: Arc::new(Vec::new),
+            chats: chat::Registry::default(),
+            store: None,
+            closing: watch::Sender::new(false),
+        }
     }
 
     async fn send(
@@ -683,9 +1046,12 @@ mod tests {
     /// way the test can end: a body that passed would ssh to `pi`.
     #[tokio::test]
     async fn tasks_refuse_a_bad_harness_or_machine_before_ssh() {
-        let (status, said) = send(Method::POST, "/tasks", Some(body("pi", "claude")), MINE).await;
+        let (status, said) = send(Method::POST, "/tasks", Some(body("pi", "aider")), MINE).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(said.contains("codex, gemini, grok or opencode"), "{said}");
+        assert!(
+            said.contains("claude, codex, gemini, grok or opencode"),
+            "{said}"
+        );
 
         for hostile in ["-oProxyCommand=id", "pi;id", "user@pi", ""] {
             let (status, said) = send(
@@ -736,6 +1102,300 @@ mod tests {
         assert_eq!((status, said.as_str()), (StatusCode::OK, "[]"));
         let (status, _) = send_as(app, Method::GET, "/tasks", None, MINE, Some("forged")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    const THREAD: &str = "0a1b2c3d4e5f6a7b";
+
+    fn workspace(name: &str, machine: &str) -> Workspace {
+        Workspace {
+            name: name.to_owned(),
+            machine: machine.to_owned(),
+            repo: "/srv/r".into(),
+            startup: None,
+        }
+    }
+
+    fn thread_place() -> Place {
+        Place {
+            id: format!("chat/kw/{THREAD}"),
+            repo: "/srv/r".to_owned(),
+            worktree: format!("/home/u/.yantra/worktrees/chat/kw/{THREAD}"),
+            branch: format!("yantra/chat/kw/{THREAD}"),
+            base: "0123abcd".to_owned(),
+        }
+    }
+
+    /// A Claude task needs a workspace on the machine, and the daemon makes
+    /// none. The machine here has none, so the refusal comes before ssh.
+    #[tokio::test]
+    async fn a_claude_task_with_no_workspace_on_the_machine_is_400_and_names_the_fix() {
+        let mut state = delegates(
+            Arc::new(ssh::machine_at),
+            crate::passkey::Passkeys::trusting(),
+            Arc::new(|_| None),
+        );
+        state.workspaces = Arc::new(|| vec![workspace("web", "box")]);
+        let (status, said) = send_to(
+            routes(state),
+            Method::POST,
+            "/tasks",
+            Some(body("pi", "claude")),
+            MINE,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+        assert!(said.contains("no workspace on `pi`"), "{said}");
+        assert!(
+            said.contains("Make a workspace for that repository"),
+            "{said}"
+        );
+    }
+
+    /// Y-849 decision 4: only the owner starts a Claude task. The token's own
+    /// workspace is on the machine, so only the harness refuses it.
+    #[tokio::test]
+    async fn an_agent_token_starts_no_claude_task() {
+        let passkeys = crate::passkey::Passkeys::memory();
+        let web = passkeys.mint_agent("web");
+        let mut state = delegates(
+            Arc::new(ssh::machine_at),
+            passkeys,
+            Arc::new(|name| (name == "web").then(|| "pi".to_owned())),
+        );
+        state.workspaces = Arc::new(|| vec![workspace("web", "pi")]);
+        let (status, said) = send_as(
+            routes(state),
+            Method::POST,
+            "/tasks",
+            Some(body("pi", "claude")),
+            MINE,
+            Some(&web.token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+        assert!(said.contains("only the owner starts one"), "{said}");
+    }
+
+    /// The owner's Claude task, as `start` records it, with a follower that
+    /// reads `chats`.
+    fn with_a_claude_task(state: &Delegates<Fake>) {
+        let ssh = Ssh::new(ssh::machine_at("pi").expect("a state directory")).expect("a machine");
+        let task = ClaudeTask::new(state.chats.clone(), ssh, "kw".to_owned(), thread_place());
+        state
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                THREAD.to_owned(),
+                Arc::new(Entry {
+                    machine: "pi".to_owned(),
+                    harness: "claude",
+                    work: Work::Claude(Box::new(task)),
+                    workspace: None,
+                }),
+            );
+    }
+
+    #[tokio::test]
+    async fn a_claude_task_lists_and_reads_as_a_chat_thread_from_memory() {
+        let state = delegates(
+            Arc::new(ssh::machine_at),
+            crate::passkey::Passkeys::trusting(),
+            Arc::new(|_| None),
+        );
+        state.chats.hold_for_test(&thread_place().id, true);
+        with_a_claude_task(&state);
+        let app: Router = routes(state);
+
+        let (status, said) = send_to(app.clone(), Method::GET, "/tasks", None, MINE).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let listed: serde_json::Value = serde_json::from_str(&said).expect("JSON");
+        assert_eq!(
+            listed,
+            serde_json::json!([{"id": THREAD, "machine": "pi", "harness": "claude",
+                "repo": "/srv/r", "workspace": "kw", "state": "running",
+                "worktree": format!("/home/u/.yantra/worktrees/chat/kw/{THREAD}"),
+                "branch": format!("yantra/chat/kw/{THREAD}")}])
+        );
+        let (status, said) = send_to(
+            app.clone(),
+            Method::GET,
+            &format!("/tasks/{THREAD}/wait?timeoutMs=1"),
+            None,
+            MINE,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let waited: serde_json::Value = serde_json::from_str(&said).expect("JSON");
+        assert_eq!(waited["state"], "running", "{said}");
+        assert_eq!(waited["waitTimedOut"], true, "{said}");
+        assert_eq!(waited["workspace"], "kw", "{said}");
+    }
+
+    /// ADR-0044 decision 12 holds for a Claude task: a token of the very
+    /// workspace the thread is in did not start it, so it does not reach it.
+    #[tokio::test]
+    async fn an_agent_token_does_not_see_or_reach_the_owners_claude_task() {
+        let passkeys = crate::passkey::Passkeys::memory();
+        let kw = passkeys.mint_agent("kw");
+        let state = delegates(
+            Arc::new(ssh::machine_at),
+            passkeys,
+            Arc::new(|name| (name == "kw").then(|| "pi".to_owned())),
+        );
+        with_a_claude_task(&state);
+        let app: Router = routes(state);
+
+        let (status, said) = send_as(
+            app.clone(),
+            Method::GET,
+            "/tasks",
+            None,
+            MINE,
+            Some(&kw.token),
+        )
+        .await;
+        assert_eq!((status, said.as_str()), (StatusCode::OK, "[]"));
+        for (method, path, body) in [
+            (Method::GET, format!("/tasks/{THREAD}"), None),
+            (Method::POST, format!("/tasks/{THREAD}/stop"), None),
+            (
+                Method::POST,
+                format!("/tasks/{THREAD}/steer"),
+                Some(steered()),
+            ),
+            (
+                Method::GET,
+                format!("/tasks/{THREAD}/wait?timeoutMs=1"),
+                None,
+            ),
+            (Method::DELETE, format!("/tasks/{THREAD}"), None),
+        ] {
+            let (status, said) = send_as(
+                app.clone(),
+                method.clone(),
+                &path,
+                body,
+                MINE,
+                Some(&kw.token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {said}");
+        }
+    }
+
+    /// A machine whose git answers one summary each time it is asked, and counts.
+    struct Git(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Exec for Git {
+        async fn exec(&self, _: &str) -> Result<ssh::Output, ssh::Error> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ssh::Output {
+                status: 0,
+                stdout: b" 1 file changed, 1 insertion(+)\n\0made.txt\0".to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    async fn until(seen: &Seen, what: &str, done: impl Fn(&Progress) -> bool) -> Progress {
+        let reached = async {
+            loop {
+                let progress = seen.lock().clone();
+                if done(&progress) {
+                    return progress;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), reached)
+            .await
+            .expect(what)
+    }
+
+    /// The follower maps the thread's turns to the task's states, takes the
+    /// summary once a turn, and keeps what it saw when the keeper has gone.
+    #[tokio::test]
+    async fn a_claude_task_follows_its_threads_turns_and_outlives_the_keeper() {
+        let chats = chat::Registry::default();
+        let id = thread_place().id;
+        chats.hold_for_test(&id, true);
+        let seen = Arc::new(Seen::running_now());
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked = {
+            let count = Arc::clone(&count);
+            move || count.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let follower = tokio::spawn(follow(
+            Arc::clone(&seen),
+            chats.clone(),
+            Git(count),
+            "kw".to_owned(),
+            thread_place(),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(seen.lock().state, delegate::State::Running);
+        assert!(!*seen.settled.borrow(), "a running turn is not settled");
+
+        chats.end_for_test(&id, "Made it.", TurnState::Completed);
+        let done = until(&seen, "the summary", |progress| progress.summary.is_some()).await;
+        assert_eq!(done.state, delegate::State::Completed);
+        assert_eq!(done.last_message.as_deref(), Some("Made it."));
+        assert_eq!(
+            done.summary.map(|summary| summary.changed),
+            Some(vec!["made.txt".to_owned()])
+        );
+        let mut settled = seen.settled.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), settled.wait_for(|settled| *settled))
+            .await
+            .expect("the task settles")
+            .expect("the task lives");
+        assert_eq!(asked(), 1, "one summary for the turn");
+
+        // The idle keeper closes: what the task saw stands.
+        chats.drop_for_test(&id);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(seen.lock().state, delegate::State::Completed);
+        assert_eq!(asked(), 1, "a keeper that goes takes no summary");
+
+        // A later turn, a steer's or the owner's, in a new keeper.
+        chats.hold_for_test(&id, true);
+        until(&seen, "the next turn", |progress| {
+            progress.state == delegate::State::Running
+        })
+        .await;
+        assert!(!*seen.settled.borrow(), "running again");
+        chats.end_for_test(&id, "Not logged in", TurnState::Failed);
+        let failed = until(&seen, "the failure", |progress| {
+            progress.state.is_terminal()
+        })
+        .await;
+        assert_eq!(
+            failed.state,
+            delegate::State::Failed("Not logged in".to_owned())
+        );
+        follower.abort();
+    }
+
+    #[test]
+    fn a_turns_end_is_the_tasks_state_and_a_failure_keeps_its_words() {
+        assert_eq!(
+            ended(TurnState::Completed, None),
+            delegate::State::Completed
+        );
+        assert_eq!(
+            ended(TurnState::Cancelled, None),
+            delegate::State::Cancelled
+        );
+        let said = "Not logged in".to_owned();
+        assert_eq!(
+            ended(TurnState::Failed, Some(&said)),
+            delegate::State::Failed(said.clone())
+        );
+        assert_eq!(
+            ended(TurnState::Failed, None),
+            delegate::State::Failed("the turn failed".to_owned())
+        );
     }
 
     #[test]

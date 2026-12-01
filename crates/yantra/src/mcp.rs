@@ -7,8 +7,8 @@
  * Kept: a steer to a running ACP turn is a cancel and a restart in the same session, and one sent
  * before the turn begins waits for it (`t3_thread_send`'s `auto`); a wait takes `timeoutMs`,
  * answers `waitTimedOut` and never cancels the task; a cancel of an ended task returns its state
- * (`task_cancel`). Changed: the tasks are the daemon's, not threads; a steer to an ended task is
- * refused, and a cancel has no child tasks to reach.
+ * (`task_cancel`). Changed: an ACP task is the daemon's, not a thread; a steer to an ended ACP
+ * task is refused, and a cancel has no child tasks to reach. A Claude task is a Chat thread (Y-849).
  */
 //! `yantra mcp`: a stdio MCP server whose tools call `yantrad`'s `/api/tasks`,
 //! so the main agent can delegate work (ADR-0033 decision 5). The room tools
@@ -112,12 +112,16 @@ fn task_tools() -> Value {
         {"name": "start_task",
          "description": "Start a coding agent on a fleet machine. It works alone in a new git worktree \
                          of the repository, on a new branch, and answers its own permission requests. \
-                         Returns the task id, the worktree and the branch.",
+                         Returns the task id, the worktree and the branch. The claude harness differs: \
+                         only the owner starts it, its task is a Chat thread in the workspace on that \
+                         repository, and the owner answers its permission requests in Chat, so the task \
+                         stays running while a request waits. The answer names that workspace. A later \
+                         turn in the thread makes the task running again.",
          "inputSchema": {"type": "object", "additionalProperties": false,
              "required": ["machine", "harness", "repo", "prompt"],
              "properties": {
                  "machine": {"type": "string", "description": "The machine, as ssh names it"},
-                 "harness": {"type": "string", "enum": ["codex", "gemini", "grok", "opencode"]},
+                 "harness": {"type": "string", "enum": ["claude", "codex", "gemini", "grok", "opencode"]},
                  "repo": {"type": "string", "description": "A directory in a git repository on that machine: absolute, or ~/…"},
                  "prompt": {"type": "string", "description": "The task, as the agent will read it"}}}},
         {"name": "task_status",
@@ -132,7 +136,8 @@ fn task_tools() -> Value {
                          starts a new turn in the same session, so the agent keeps its context. A task that \
                          has not begun its first turn gets the prompt when that turn ends. A task that has \
                          ended refuses it. A task that ends before its agent reads the prompt \
-                         shows steerDropped: true.",
+                         shows steerDropped: true. A claude task differs: the prompt waits for the running \
+                         turn to end, and an ended task takes it as its next turn.",
          "inputSchema": {"type": "object", "additionalProperties": false, "required": ["id", "prompt"],
              "properties": {
                  "id": id["properties"]["id"],
@@ -147,10 +152,11 @@ fn task_tools() -> Value {
                                "description": "How long to wait, in milliseconds: 60000 if left out, 600000 at most"}}}},
         {"name": "cancel_task",
          "description": "Cancel a task's turn and end its agent. The worktree stays, so its diff can be reviewed. \
-                         A task that has already ended returns its state.",
+                         A task that has already ended returns its state. A claude task's thread stays in Chat.",
          "inputSchema": id},
         {"name": "remove_task",
-         "description": "Stop a task, then delete its worktree and its branch on the machine.",
+         "description": "Stop a task, then delete its worktree and its branch on the machine. \
+                         For a claude task, that removes its Chat thread.",
          "inputSchema": id},
     ])
 }
@@ -434,10 +440,12 @@ mod tests {
                     "harness": "opencode", "repo": body["repo"],
                     "worktree": "/home/u/.yantra/worktrees/ab12cd34", "branch": "yantra/ab12cd34"});
                 (StatusCode::CREATED, started.to_string())
+            } else if body["harness"] == "claude" {
+                (StatusCode::CREATED, json!({"heard": body}).to_string())
             } else {
                 (
                     StatusCode::BAD_REQUEST,
-                    "`claude` is not a harness Yantra drives over ACP".to_owned(),
+                    "`aider` is not a harness: claude, codex, gemini, grok or opencode".to_owned(),
                 )
             }
         }
@@ -670,6 +678,10 @@ mod tests {
             assert_eq!(answers[1]["result"]["tools"][7 + n], room::tools()[n]);
         }
         let tools = &answers[1]["result"]["tools"];
+        assert_eq!(
+            tools[0]["inputSchema"]["properties"]["harness"]["enum"],
+            json!(["claude", "codex", "gemini", "grok", "opencode"])
+        );
         assert_eq!(tools[3]["inputSchema"]["required"], json!(["id", "prompt"]));
         assert_eq!(
             tools[4]["inputSchema"]["properties"]["timeoutMs"],
@@ -744,6 +756,13 @@ mod tests {
         assert_eq!(body["branch"], "yantra/ab12cd34");
         assert_eq!(body["repo"], "~/r");
 
+        let asked =
+            json!({"machine": "pi", "harness": "claude", "repo": "~/r", "prompt": "fix it"});
+        let claude = one_call(daemon.clone(), "start_task", asked.clone()).await;
+        assert_eq!(claude["isError"], false, "{claude}");
+        let body: Value = serde_json::from_str(text(&claude)).expect("JSON");
+        assert_eq!(body["heard"], asked, "the daemon decides what claude means");
+
         let status = one_call(daemon.clone(), "task_status", json!({"id": "ab12cd34"})).await;
         assert!(text(&status).contains("Fixed it."), "{status}");
         let listed = one_call(daemon.clone(), "list_tasks", json!({})).await;
@@ -770,12 +789,12 @@ mod tests {
         let refused = one_call(
             daemon,
             "start_task",
-            json!({"machine": "pi", "harness": "claude", "repo": "~/r", "prompt": "x"}),
+            json!({"machine": "pi", "harness": "aider", "repo": "~/r", "prompt": "x"}),
         )
         .await;
         assert_eq!(refused["isError"], true);
         assert!(
-            text(&refused).starts_with("yantrad answered 400: `claude`"),
+            text(&refused).starts_with("yantrad answered 400: `aider`"),
             "{refused}"
         );
     }

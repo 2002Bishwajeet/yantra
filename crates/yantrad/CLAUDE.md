@@ -957,6 +957,11 @@ a keeper on its machine ([`keep.rs`](../yantra-core/src/keep.rs)): the tmux sess
   each thread, and `Registry::watched` is true only when the keeper has more sockets than guests.
   So a request that only a guest sees still notifies the owner, and a guest does not keep an idle
   ACP agent. A guest counts from its upgrade, so the error is one notification too many.
+- **A Claude task's thread starts with no socket** (Y-849). `chat::start_task` runs the first turn
+  in `Supervised`, so the daemon answers no request and the owner answers in Chat. The task takes
+  no subscription, because a subscriber counts as somebody attached and would stop the
+  notification below. `chat::steer_task` sends a follow-up prompt at `cap` of the thread's last
+  mode, as a room's turn runs, because an agent sent it.
 - **A request nobody is attached to see sends one notification** (Y-451), titled with
   `Phase::WaitingForApproval`'s headline. A Claude turn that ends with nobody attached, a wake
   included, sends one in `Phase::Completed` (ADR-0041 decision 3). The body names the workspace
@@ -1324,6 +1329,26 @@ A task takes its own diff summary when its turn ends, and `POST /api/tasks/{id}/
 the daemon begins to shut down, because a graceful shutdown waits for every request in flight.
 Starting, stopping and removing a task await ssh, because each is a write sent once. A steer only
 queues its prompt in memory; a steer the task ended before sending shows as `steerDropped`.
+
+**A task with the `claude` harness is a Chat thread, and only the owner starts one** (Y-849).
+`Harness` still has no Claude ([ADR-0033](../../docs/adr/0033-other-harnesses-speak-acp-and-claude-delegates.md)
+decision 1), so `tasks.rs` takes another path for it:
+
+- **The thread needs a workspace, and the daemon makes none.** `delegate::workspace_on` asks git on
+  the machine, in one round trip, which workspace there has the asked repository's top level. Two
+  workspaces on one repository give the first by name. No match is a `400` that says to make a
+  workspace.
+- **An agent token gets `403`.** A Chat turn's token could start Claude threads with no count
+  limit, and no ADR says which mode a token's task runs in. The four ACP harnesses are unchanged.
+- **The task id is the thread's id**, and the answer adds `workspace`. `chat::start_task` opens
+  the thread and starts its turn with no socket.
+- **A follower task keeps what it last saw of the thread.** It waits on `chat::Registry::changed`
+  and reads `Registry::turn`, both in memory. So `GET` and `wait` still read memory, and they still
+  answer after the keeper closes. The follower takes the summary over ssh when a turn ends. A later
+  turn in the thread makes the task `running` again.
+- **A steer is held behind the running turn**, as a turn a person sends is. A thread with no
+  keeper starts one, and that awaits ssh. `stop` cancels the turn and leaves the keeper. `DELETE`
+  cancels the turn and removes the thread through `write::remove_thread`, as `chat rm` does.
 
 **Y-418 is the ninth, on `terminal.rs`'s licence**: `mic.rs` holds one ssh for as long as a button
 is held, and only after the upgrade has answered.
