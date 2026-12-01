@@ -95,6 +95,18 @@ impl Lease {
     }
 }
 
+/// What the owner sees of one link or one visit. It holds no code and no token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guest {
+    pub id: String,
+    /// `false` while nobody has opened the link.
+    pub opened: bool,
+    /// Since the join, or since the link was made.
+    pub since: Duration,
+    /// Until the cap, or until the link no longer opens.
+    pub left: Duration,
+}
+
 /// Every open link by its code, and every live lease by its token.
 #[derive(Default)]
 pub struct Leases {
@@ -189,6 +201,32 @@ impl Leases {
         self.invites.retain(|_, invite| invite.id != id);
         self.leases.retain(|_, lease| lease.id != id);
         held != self.invites.len() + self.leases.len()
+    }
+
+    /// Every link and every visit of `thread`, the oldest first.
+    pub fn on(&mut self, thread: &Thread, now: Instant) -> Vec<Guest> {
+        self.sweep(now);
+        let seen = |id: &str, opened, from: Instant, lasts: Duration| {
+            let since = now.saturating_duration_since(from);
+            Guest {
+                id: id.to_owned(),
+                opened,
+                since,
+                left: lasts.saturating_sub(since),
+            }
+        };
+        let links = self
+            .invites
+            .values()
+            .filter(|invite| invite.thread == *thread);
+        let visits = self.leases.values().filter(|lease| lease.thread == *thread);
+        let mut guests: Vec<Guest> = links
+            .map(|invite| seen(&invite.id, false, invite.made, OPENS_WITHIN))
+            .chain(visits.map(|lease| seen(&lease.id, true, lease.opened, lease.cap.0)))
+            .collect();
+        // The maps have no order, and two entries of one instant need the id.
+        guests.sort_by(|a, b| b.since.cmp(&a.since).then_with(|| a.id.cmp(&b.id)));
+        guests
     }
 
     fn held(&mut self, token: &str, guest: &Identity, now: Instant) -> Result<&mut Lease, Refused> {
@@ -431,6 +469,74 @@ mod tests {
         // A stranger's beat did not move the heartbeat.
         let at = now + SILENCE;
         assert_eq!(leases.admit(&token, &friend(), at), Err(Refused::NoLease));
+    }
+
+    #[test]
+    fn the_owner_sees_the_links_and_visits_of_one_thread_and_not_what_ended() {
+        let mut leases = Leases::default();
+        let start = Instant::now();
+        let other = Thread {
+            workspace: "web".to_owned(),
+            thread: "b".to_owned(),
+        };
+        assert!(leases.on(&thread(), start).is_empty());
+
+        let (visit, token) = opened(&mut leases, Cap::hours(4).expect("a cap"), start);
+        let link = invited(&mut leases, hour(), start + MINUTE);
+        let elsewhere = leases
+            .invite(other.clone(), hour(), start)
+            .expect("entropy");
+
+        let at = start + 3 * MINUTE;
+        let seen = leases.on(&thread(), at);
+        assert_eq!(
+            seen,
+            [
+                Guest {
+                    id: visit.clone(),
+                    opened: true,
+                    since: 3 * MINUTE,
+                    left: 4 * 60 * MINUTE - 3 * MINUTE,
+                },
+                Guest {
+                    id: link.id.clone(),
+                    opened: false,
+                    since: 2 * MINUTE,
+                    left: OPENS_WITHIN - 2 * MINUTE,
+                },
+            ]
+        );
+        let printed = format!("{seen:?}");
+        assert!(!printed.contains(&link.code) && !printed.contains(&token));
+        let ids = |guests: Vec<Guest>| guests.into_iter().map(|g| g.id).collect::<Vec<_>>();
+        assert_eq!(ids(leases.on(&other, at)), [elsewhere.id]);
+
+        // The visit goes silent at 5:00, and the link stops opening at 31:00.
+        assert_eq!(ids(leases.on(&thread(), start + SILENCE)), [link.id]);
+        let at = start + MINUTE + OPENS_WITHIN;
+        assert!(leases.on(&thread(), at).is_empty());
+
+        let (kept, _) = opened(&mut leases, hour(), at);
+        let ended = invited(&mut leases, hour(), at);
+        assert!(leases.end(&ended.id, at));
+        assert_eq!(ids(leases.on(&thread(), at)), [kept]);
+    }
+
+    #[test]
+    fn two_entries_of_one_instant_list_by_id() {
+        let mut leases = Leases::default();
+        let now = Instant::now();
+        let mut made: Vec<String> = (0..8)
+            .map(|_| invited(&mut leases, hour(), now).id)
+            .collect();
+        made.sort();
+
+        let seen: Vec<String> = leases
+            .on(&thread(), now)
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(seen, made);
     }
 
     #[test]

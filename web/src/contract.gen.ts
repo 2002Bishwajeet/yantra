@@ -24,6 +24,7 @@ import type {
   Connection,
   Device,
   Event,
+  Guest,
   GuestInvite,
   GuestInvited,
   GuestJoin,
@@ -744,6 +745,21 @@ export const guestInvited = {
   "id": "0123456789abcdef0123456789abcdef",
   "url": "https://hub.example.ts.net:8443/join/fedcba9876543210fedcba9876543210"
 } satisfies GuestInvited
+
+export const guests = [
+  {
+    "id": "0123456789abcdef0123456789abcdef",
+    "left": 13680,
+    "opened": true,
+    "since": 720
+  },
+  {
+    "id": "89abcdef0123456789abcdef01234567",
+    "left": 1740,
+    "opened": false,
+    "since": 60
+  }
+] satisfies Guest[]
 
 export const guestJoin = {
   "code": "fedcba9876543210fedcba9876543210"

@@ -1,0 +1,74 @@
+/* The sheets draw in a portal, so the slot is empty unless the chunk failed.
+   Its error takes a row of its own in the header, as a git failure does. */
+.guests__slot {
+  flex: 1 1 100%;
+}
+
+.guests__slot:empty {
+  display: none;
+}
+
+.guests__sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.guests__sheet > * {
+  margin: 0;
+}
+
+.guests__cap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Three equal segments across the sheet, for a thumb. */
+.guests__cap .m3-segmented {
+  width: 100%;
+}
+
+.guests__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.guests__steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0 0 0 20px;
+  list-style: decimal;
+}
+
+/* The link is the sheet's one thing to take away, so it gets a tier that shows on the dialog and on the bottom sheet. */
+.guests__sheet .m3-copyable[data-hero] .m3-copyable__text {
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+.guests__help {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.guests__help > * {
+  margin: 0;
+}
+
+.guests__who {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+}
+
+.guests__who .m3-state {
+  font: var(--md-sys-typescale-body-small);
+  letter-spacing: var(--md-sys-typescale-body-small-tracking);
+  color: var(--md-sys-color-on-surface-variant);
+}

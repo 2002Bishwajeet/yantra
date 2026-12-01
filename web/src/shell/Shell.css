@@ -386,61 +386,81 @@
   outline: none;
 }
 
-/* Y-678: a route change slides the content by direction while the chrome
-   stays put. Each named piece gets its own transition group; without a type
-   (Firefox before it has types) the root keeps the browser's plain fade.
-   The names apply only during a transition: a standing name changed text rendering. */
+/* Y-847: a route change moves only the content slot. The rail, the bars and the
+   FAB keep their own groups and stand still; the root does not animate, so the
+   page itself is never replaced. The names apply only during a transition: a
+   standing name changed text rendering. */
 :root:active-view-transition {
+  .shell__main { view-transition-name: shell-main; }
   .shell__bar { view-transition-name: shell-bar; }
   .m3-navigation-bar { view-transition-name: shell-nav; }
   .rail, .m3-rail { view-transition-name: shell-rail; }
   .shell__fab { view-transition-name: shell-fab; }
   .shell__rail-fab { view-transition-name: shell-rail-fab; }
+
+  /* The UA blends the two root images with plus-lighter; two opaque images
+     would add up and flash the background. */
+  &::view-transition-old(root),
+  &::view-transition-new(root),
+  &::view-transition-group(root) { animation: none; mix-blend-mode: normal; }
+  &::view-transition-group(shell-main) { animation: none; }
 }
 
-::view-transition-old(root),
-::view-transition-new(root) {
+/* Without a type (Firefox before it has types) the slot keeps a plain fade. */
+::view-transition-old(shell-main),
+::view-transition-new(shell-main) {
   animation-duration: var(--md-sys-motion-duration-fast-spatial);
   animation-timing-function: var(--md-sys-motion-easing-emphasized);
 }
 
+/* Y-732: M3 fade through. The old content is gone before the new arrives, so
+   the two never show at once, and nothing moves sideways. A wide screen uses it
+   for every move: the rail stays, so a slide would only say the slot moved. */
+@keyframes shell-tab-out { to { opacity: 0; } }
+@keyframes shell-tab-in { from { opacity: 0; transform: scale(0.98); } }
+
+:root:active-view-transition {
+  &::view-transition-old(shell-main) {
+    animation: shell-tab-out 90ms var(--md-sys-motion-easing-emphasized-accelerate) both;
+  }
+  &::view-transition-new(shell-main) {
+    animation: shell-tab-in 210ms var(--md-sys-motion-easing-emphasized-decelerate) 90ms both;
+  }
+}
+
+/* A phone draws a page under a tab as a pushed page, so there the slot slides
+   by direction. Between tabs it keeps the fade through. */
 @keyframes shell-axis-out-forward { to { opacity: 0; transform: translateX(-30px); } }
 @keyframes shell-axis-in-forward { from { opacity: 0; transform: translateX(30px); } }
 @keyframes shell-axis-out-back { to { opacity: 0; transform: translateX(30px); } }
 @keyframes shell-axis-in-back { from { opacity: 0; transform: translateX(-30px); } }
 
-:root:active-view-transition-type(forward) {
-  &::view-transition-old(root) { animation-name: shell-axis-out-forward; }
-  &::view-transition-new(root) { animation-name: shell-axis-in-forward; }
-}
-
-:root:active-view-transition-type(back) {
-  &::view-transition-old(root) { animation-name: shell-axis-out-back; }
-  &::view-transition-new(root) { animation-name: shell-axis-in-back; }
-}
-
-/* Y-732: M3 fade through between tabs. The old page is gone before the new one
-   arrives, so the two never show at once, and nothing moves sideways. */
-@keyframes shell-tab-out { to { opacity: 0; } }
-@keyframes shell-tab-in { from { opacity: 0; transform: scale(0.98); } }
-
-:root:active-view-transition-type(tab) {
-  &::view-transition-old(root) {
-    animation: shell-tab-out 90ms var(--md-sys-motion-easing-emphasized-accelerate) both;
+@media (max-width: 599px), ((pointer: coarse) and (orientation: landscape) and (max-height: 479px)) {
+  :root:active-view-transition-type(forward) {
+    &::view-transition-old(shell-main) {
+      animation: shell-axis-out-forward var(--md-sys-motion-duration-fast-spatial) var(--md-sys-motion-easing-emphasized) both;
+    }
+    &::view-transition-new(shell-main) {
+      animation: shell-axis-in-forward var(--md-sys-motion-duration-fast-spatial) var(--md-sys-motion-easing-emphasized) both;
+    }
   }
-  &::view-transition-new(root) {
-    animation: shell-tab-in 210ms var(--md-sys-motion-easing-emphasized-decelerate) 90ms both;
+  :root:active-view-transition-type(back) {
+    &::view-transition-old(shell-main) {
+      animation: shell-axis-out-back var(--md-sys-motion-duration-fast-spatial) var(--md-sys-motion-easing-emphasized) both;
+    }
+    &::view-transition-new(shell-main) {
+      animation: shell-axis-in-back var(--md-sys-motion-duration-fast-spatial) var(--md-sys-motion-easing-emphasized) both;
+    }
   }
 }
 
-/* Y-737: beside its list, a detail pane changes alone. The root does not move,
-   so the list stays still; the pane has its own group and fades through. A phone
-   draws the list and the detail as separate pages, so it keeps the slide. */
+/* Y-737: beside its list, a detail pane changes alone. The slot does not move,
+   so the list stays still; the pane has its own group and fades through. */
 @media (min-width: 600px) and (not ((pointer: coarse) and (orientation: landscape) and (max-height: 479px))) {
   :root:active-view-transition-type(pane) {
     .settings__pane { view-transition-name: settings-pane; }
-    &::view-transition-old(root),
-    &::view-transition-new(root) { animation: none; }
+    &::view-transition-old(shell-main),
+    &::view-transition-new(shell-main) { animation: none; }
     &::view-transition-group(settings-pane) { animation: none; }
     &::view-transition-old(settings-pane) {
       animation: shell-tab-out 90ms var(--md-sys-motion-easing-emphasized-accelerate) both;

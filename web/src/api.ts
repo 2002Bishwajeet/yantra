@@ -884,6 +884,12 @@ export type GuestInvite = { hours: 1 | 4 | 8 }
  *  the single-use code. `id` is what `DELETE /api/guests/{id}` ends. */
 export type GuestInvited = { id: string; url: string }
 
+/** One entry of `GET /api/workspaces/{name}/threads/{thread}/guests`: a visit,
+ *  or a link that nobody has opened. `since` and `left` are whole seconds: since
+ *  the join or since the link was made, and until the cap or until the link no
+ *  longer opens. A guest has no name until Y-843. */
+export type Guest = { id: string; opened: boolean; since: number; left: number }
+
 /** The body of `POST /api/guest/join`: the code from `/join/<code>`. The
  *  answer is a 204 with the guest cookie. A `GET` never opens a link. */
 export type GuestJoin = { code: string }
