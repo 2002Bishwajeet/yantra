@@ -1,6 +1,6 @@
 export const meta = {
   name: 'build-rows',
-  description: 'Build open tracker rows unattended: rank, build, verify, review, simplify, merge (CLAUDE.md §B7)',
+  description: 'Build open tracker rows unattended: rank, build, verify, review, simplify, merge (docs/build-loop.md)',
   whenToUse: 'The owner wants open tracker rows built and merged without reviewing each one',
   phases: [
     { title: 'Look', detail: 'read the real box with the read-only session, and add a row for each wrong state' },
@@ -53,7 +53,7 @@ const GATE_SH = `${REPO}/.claude/workflows/gate.sh`
 const GATE = (row) => `Push the branch and open its PR first: ${PUSH_PR(row)} Then run the Then commands below and wait for CI, both in one background shell as the next lines say. \`bash ${MERGE_GUARD} <pr number>\` waits until every check on the pushed commit completes, and exits 0 only when all are green and the required checks are present.`
 
 const RULES = (wt) => `
-Rules for this run (CLAUDE.md §B7, the build loop):
+Rules for this run (docs/build-loop.md, the build loop):
 - Work only inside the worktree ${wt}. Never touch ${REPO} itself.
 - Do not edit tracker.md, docs/session-log.md, or any llms.txt or README.md. Every row edits them, so each one made the next merge conflict. The record stage updates them for the whole wave in one PR (Y-836).
 - Run every local cargo, npm, npx, just or podman command through \`~/.claude/bin/heavy\` (for example \`~/.claude/bin/heavy cargo nextest run -p yantrad foo\`). It is a machine-wide lock that other projects' agents on this laptop share, so two heavy commands never run at once and the laptop does not run out of memory. It waits for the lock by itself; do not kill a waiting command.
@@ -187,14 +187,14 @@ const LOOK_SCHEMA = {
   required: ['looked', 'skipped', 'ask', 'box', 'findings', 'rows', 'pr'],
 }
 
-// Y-835: CLAUDE.md §B7, "It looks at the real box first". The rows it adds are on origin/main before triage reads it.
+// Y-835: docs/build-loop.md, "It looks at the real box first". The rows it adds are on origin/main before triage reads it.
 const LOOK = `${REPO}/.claude/workflows/look.sh`
 const LOOK_DIR = `${REPO}/.claude/build-loop/look/${TODAY}`
 const LOOK_LOG = `${LOOK_DIR}/look.log`
 const LOOK_SESSION = '~/.config/yantra/walk-session'
 const LOOK_ASK = `Open the box's dashboard, go to Settings, then Devices, and press Make a token under Read-only session. Save the token on this laptop in ${LOOK_SESSION} and run chmod 600 on that file. The build loop reads the box's pages with it before it builds; without it each run skips that look.`
 function lookPrompt() {
-  return `Look at the real box before any row is built (CLAUDE.md §B7, "It looks at the real box first"). You open pages and press nothing: the box is the owner's real one.
+  return `Look at the real box before any row is built (docs/build-loop.md, "It looks at the real box first"). You open pages and press nothing: the box is the owner's real one.
 1. Run \`mkdir -p ${LOOK_DIR} && rm -f ${LOOK_LOG}\`. The look installs the dashboard's packages when the checkout has none, waits for the laptop's lock for heavy commands and then opens each page in two browsers, which can take longer than a Bash call. look.sh takes that lock by itself, and the lock does not nest: never put heavy in front of it. ${DETACH(LOOK_LOG, 'LOOK_EXIT', `bash ${LOOK} ${LOOK_DIR}`)} ${BLOCK(LOOK_LOG, 'LOOK_EXIT')} It reads the owner's read-only session from ${LOOK_SESSION}. Never read, print or copy that file, and never put what it holds in a command, a row, a PR or your answer.
 2. LOOK_EXIT=3 means the laptop holds no usable session. Return looked=false, the log's "look:" line as skipped, and this text as ask: "${LOOK_ASK}" LOOK_EXIT=4 means the box did not answer: return looked=false, the "look:" line as skipped and an empty ask. On any other value but 0, and when the line never comes, return looked=false, the last lines of the log as skipped and an empty ask. In each case findings and rows are empty.
 3. On LOOK_EXIT=0, put the log's "box:" line in box. Read every TXT and PNG file in ${LOOK_DIR} with the Read tool, and read responses.txt and errors.txt there. Check the copy word by word in the TXT files, never only in a picture.
@@ -209,11 +209,11 @@ function triagePrompt(exclude) {
 Rank the open rows in its §3 that an agent can finish alone today.
 
 Eligible: status ⬜ todo, every row in Depends is ✅ done or 🔵 review (a 🔵 review row has merged; only a release has not marked it) or is itself eligible today, and an agent can prove the done condition on this Linux box with cargo, podman and Playwright. A row that depends on an eligible todo row is eligible too: list those dependencies in after, and the run starts it when they merge (Y-853). A chain of such rows is eligible to its end.
-Not eligible: anything CLAUDE.md §B7 excludes. That covers rows that need the owner, a phone, a Pi, audio hardware, the Mac's keyboard or screen, Figma or Claude Design, a release cut, a new or amended ADR, or an answer to an open question. A check on a Mac over ssh is eligible: \`ssh biswa@bishwajeets-macbook-pro\` reaches the real Mac.
+Not eligible: anything docs/build-loop.md excludes. That covers rows that need the owner, a phone, a Pi, audio hardware, the Mac's keyboard or screen, Figma or Claude Design, a release cut, a new or amended ADR, or an answer to an open question. A check on a Mac over ssh is eligible: \`ssh biswa@bishwajeets-macbook-pro\` reaches the real Mac.
 Also skip: ${exclude.length ? exclude.join(', ') : 'nothing else'}.
 Also skip a row that an earlier report in ${REPO}/.claude/build-loop/ parked, unless its reason no longer holds on origin/main.${RETRY.length ? `\nThe owner asked to retry these parked rows, so they are eligible if nothing else rules them out: ${RETRY.join(', ')}. An open PR does not rule a retried row out: it continues on that PR's branch.` : ''}
 
-Priority, from CLAUDE.md §B7: 0 = a defect the owner or the box look found on the real box (the row quotes the owner, the walk or the box look), 1 = a row that milestone M18 (the daily driver) lists, 2 = closes or unblocks another open milestone, 3 = another defect or a red suite, 4 = a feature whose dependencies are done, 5 = debt. Ties go to the lower Y-number.
+Priority, from docs/build-loop.md: 0 = a defect the owner or the box look found on the real box (the row quotes the owner, the walk or the box look), 1 = a row that milestone M18 (the daily driver) lists, 2 = closes or unblocks another open milestone, 3 = another defect or a red suite, 4 = a feature whose dependencies are done, 5 = debt. Ties go to the lower Y-number.
 Put each priority 0 or 1 row that is blocked only on the owner in owner_asks, with the exact step the owner takes and why. If owner_asks is not empty, return no row of priority 3 or higher in rows: move them to skipped with the reason "waits behind an owner ask".${only ? ` The owner named these rows for this run, so that rule does not hold for them: ${only.join(', ')}.` : ''}
 For each eligible row give its size, its kind (rust-transport for ssh, tmux or socket code; rust; web; docs), its risk (security, hard or normal, as the schema says) and the files it will edit: read the code to find them, because a folder such as web/src blocks every other row in it. Put every row you rejected in skipped with one line of reason.`
 }
@@ -390,7 +390,7 @@ async function runRow(row, built = () => {}) {
 - Else run git worktree add -b ${branch} ${wt} origin/main.
 If ${branch} has commits ahead of origin/main, read them (git log -p origin/main..HEAD) and plan from where they stop.
 Then plan ${row.id} ("${row.title}") in ${wt}. Read the row in tracker.md, the CLAUDE.md, tracker.md and llms.txt of each crate it touches, and the code.${retried}
-Write a short plan and the checks that prove the row's done condition. Set park=true if the row needs something CLAUDE.md §B7 excludes.${RULES(wt)}`,
+Write a short plan and the checks that prove the row's done condition. Set park=true if the row needs something docs/build-loop.md excludes.${RULES(wt)}`,
     { label: `plan:${row.id}`, phase: 'Build', schema: PLAN_SCHEMA, ...(risky(row) ? HARD : { model: 'opus', effort: row.kind === 'rust-transport' ? 'high' : 'medium' }) },
   )
   if (!plan) return park('the planner died')
