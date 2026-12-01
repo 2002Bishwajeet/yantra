@@ -680,12 +680,17 @@ async fn provider_auth<E: Exec>(
     }
 
     let mut credentialled = Vec::new();
+    // A provider that could not be asked does not hide one that answered: on
+    // the real Mac `glab` took 31 s to fail while `gh` held a credential.
+    let mut not_asked = None;
     for (name, path) in &providers {
         let command = format!("{} auth status >/dev/null 2>&1", sq(path));
         match exec.exec(&command).await {
             Ok(out) if out.success() => credentialled.push(*name),
             Ok(_) => {}
-            Err(err) => return unknown(PROVIDER_AUTH, format!("could not be asked: {err}")),
+            Err(err) => {
+                not_asked = Some(unknown(PROVIDER_AUTH, format!("could not be asked: {err}")));
+            }
         }
     }
 
@@ -693,7 +698,7 @@ async fn provider_auth<E: Exec>(
         match os {
             Ok(Os::Other) => {}
             Ok(Os::MacOs) => match asked_inside(exec, &providers, tmux).await {
-                Ok(found) => credentialled = found,
+                Ok(inside) => (credentialled, not_asked) = inside,
                 Err(check) => return check,
             },
             Err(err) => return unknown(PROVIDER_AUTH, format!("could not be asked: {err}")),
@@ -701,6 +706,9 @@ async fn provider_auth<E: Exec>(
     }
 
     if credentialled.is_empty() {
+        if let Some(check) = not_asked {
+            return check;
+        }
         let asked: Vec<&str> = providers.iter().map(|(name, _)| *name).collect();
         return absent(
             PROVIDER_AUTH,
@@ -717,12 +725,14 @@ async fn provider_auth<E: Exec>(
 }
 
 /// [`provider_auth`]'s question again, inside the Mac's login-session tmux
-/// server. `Err` is the check to report, because it could not be asked there.
+/// server. `Err` is the check to report, because none could be asked there.
+/// `Ok` holds the providers that found a credential, and the check to report
+/// when none did and one of them could not be asked.
 async fn asked_inside<E: Exec>(
     exec: &E,
     providers: &[(&'static str, String)],
     tmux: Option<&Tmux>,
-) -> Result<Vec<&'static str>, Check> {
+) -> Result<(Vec<&'static str>, Option<Check>), Check> {
     let Some(tmux) = tmux else {
         return Err(unknown(
             PROVIDER_AUTH,
@@ -737,21 +747,20 @@ async fn asked_inside<E: Exec>(
     }
 
     let mut found = Vec::new();
+    let mut not_asked = None;
     for (name, path) in providers {
         // run-shell ends in `exit 0`, so the status crosses as a mark on stdout.
         let command = format!("{} auth status >/dev/null 2>&1 && echo {FOUND}", sq(path));
-        let out = exec
-            .exec(&tmux::run_shell(&tmux.command(), &command))
-            .await
-            .map_err(|err| could_not(&err))?;
-        if !out.success() {
-            return Err(could_not(&String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        if String::from_utf8_lossy(&out.stdout).contains(FOUND) {
-            found.push(*name);
+        match exec.exec(&tmux::run_shell(&tmux.command(), &command)).await {
+            Ok(out) if !out.success() => {
+                not_asked = Some(could_not(&String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            Ok(out) if String::from_utf8_lossy(&out.stdout).contains(FOUND) => found.push(*name),
+            Ok(_) => {}
+            Err(err) => not_asked = Some(could_not(&err)),
         }
     }
-    Ok(found)
+    Ok((found, not_asked))
 }
 
 /// ADR-0018's gate: can the process that will fork the agent reach the account?
@@ -2267,6 +2276,8 @@ mod tests {
         /// A `tmux -D` server with no session still answers `list-sessions`.
         sessions: bool,
         gh_inside: bool,
+        /// `glab` does not answer, over ssh or inside the server.
+        glab_hangs: bool,
         asked: std::sync::Mutex<Vec<String>>,
     }
 
@@ -2277,6 +2288,7 @@ mod tests {
                 server,
                 sessions: true,
                 gh_inside,
+                glab_hangs: false,
                 asked: std::sync::Mutex::default(),
             }
         }
@@ -2293,6 +2305,9 @@ mod tests {
                 .lock()
                 .expect("not poisoned")
                 .push(command.to_owned());
+            if self.glab_hangs && command.contains("bin/glab") {
+                return Err(ssh::Error::TimedOut { seconds: 10 });
+            }
             let no_server = "no server running on /tmp/tmux-501/default\n";
             let (status, stdout, stderr) = if command == "uname -s" {
                 (0, self.os, "")
@@ -2398,6 +2413,32 @@ mod tests {
 
         let found = provider_auth(&mac, gh(), None, &Ok(Os::MacOs)).await;
         assert_eq!(found.state, State::Unknown, "{}", found.detail);
+    }
+
+    /// Measured on the real Mac, 2026-12-01: `glab auth status` took 31 s to
+    /// fail, over ssh and inside the server, and `gh` held a credential.
+    #[tokio::test]
+    async fn a_provider_that_cannot_be_asked_does_not_hide_one_that_answered() {
+        let both = || {
+            let mut providers = gh();
+            providers.push(("glab", "/opt/homebrew/bin/glab".to_owned()));
+            providers
+        };
+        let mut mac = Mac::new("Darwin\n", true, true);
+        mac.glab_hangs = true;
+        let tmux = Tmux::resolve(&mac).await.expect("a tmux");
+        let found = provider_auth(&mac, both(), Some(&tmux), &Ok(Os::MacOs)).await;
+        assert_eq!(found.state, State::Present, "{}", found.detail);
+        assert!(found.detail.starts_with("gh reports"), "{}", found.detail);
+
+        // R-23: glab may hold the credential, so this is not absent.
+        let mut mac = Mac::new("Darwin\n", true, false);
+        mac.glab_hangs = true;
+        for os in [Os::MacOs, Os::Other] {
+            let found = provider_auth(&mac, both(), Some(&tmux), &Ok(os)).await;
+            assert_eq!(found.state, State::Unknown, "{}", found.detail);
+            assert!(found.detail.contains("did not finish"), "{}", found.detail);
+        }
     }
 
     /// Y-640: a machine's Claude files, and the names its agent's PATH lacks,
