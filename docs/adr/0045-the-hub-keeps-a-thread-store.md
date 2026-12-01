@@ -196,3 +196,12 @@ Accessed 2026-11-09.
 >
 > **What changed upstream of the reasoning:** the 2026-11-12 note assumed that Yantra already
 > recorded each clone. It did not.
+
+> **ADR-0045, decision 2, 2026-12-01 ([Y-848](../../tracker.md), owner):** a thread row also names
+> the hub account that opened the thread, when a delegate opened it
+> ([ADR-0049](0049-the-owner-delegates-chat-threads-to-a-hub-account.md) decision 7). The daemon
+> writes the name from the socket's uid. It uses the name to keep a delegate to its own threads and
+> to label the thread in Chat. The column holds no message text and no secret.
+>
+> **What changed upstream of the reasoning:** until ADR-0049 only the owner opened a thread through
+> the daemon, so a row did not need to say who did.

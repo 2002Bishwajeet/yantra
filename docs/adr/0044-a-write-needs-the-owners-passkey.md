@@ -327,3 +327,19 @@ Accessed 2026-11-09.
 > passes only the guest routes and dies with the lease
 > ([ADR-0048](0048-a-guest-joins-a-live-session-by-link.md) decision 5). Every owner route still
 > needs a passkey session.
+
+> **Decisions 7 and 9 gain a delegation, 2026-12-01 ([Y-848](../../tracker.md), owner).**
+> [ADR-0049](0049-the-owner-delegates-chat-threads-to-a-hub-account.md) lets the owner lend one hub
+> account three actions on Chat threads. `passkeys.toml` gains a `[[delegation]]` row for each one:
+> the account, its uid, the passkey that approved it, its dates, its permission mode and its
+> workspaces. The row holds no token and no hash, because the socket's uid is the proof, so the file
+> still holds no value that grants access. The Devices rules of decision 9 apply: the owner lists
+> and revokes a delegation, and removing a passkey revokes each delegation that it approved.
+>
+> **One route now asks for a fresh passkey tap.** The first *Not decided here* item left a step-up
+> open. Making a delegation is a step-up: a live session cookie alone does not pass it. The item
+> stays open for a write that spends money or pushes to GitHub.
+>
+> **What changed upstream of the reasoning:** decision 12 gave an agent rights only through a grant
+> that the owner approves for each task. The owner asked on 2026-12-01 for a standing right for an
+> account that the owner trusts (#927).

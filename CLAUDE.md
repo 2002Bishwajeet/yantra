@@ -146,7 +146,7 @@ beside the first. **Since 2026-10-19 it also writes the owner's dashboard layout
 with no fleet state and no secret ([ADR-0036](docs/adr/0036-the-dashboard-layout-syncs-through-the-daemon.md)). **Since 2026-10-20 it also writes each room's definition**
 to `~/.config/yantra/rooms/<name>.toml`, with no message, no fleet state and no secret
 ([ADR-0039](docs/adr/0039-a-room-is-a-shared-project.md)). **Since 2026-11-09 it also writes
-`~/.config/yantra/passkeys.toml`**, with passkey public keys and session token hashes only, no fleet
+`~/.config/yantra/passkeys.toml`**, with passkey public keys, session token hashes and delegation rows only, no fleet
 state and no secret value ([ADR-0044](docs/adr/0044-a-write-needs-the-owners-passkey.md)). The appliance may keep a conversation history that the daemon never touches —
 [ADR-0032](docs/adr/0032-the-appliance-keeps-the-conversation-history-encrypted.md).
 **Since 2026-11-09 the daemon also keeps one store**, `~/.local/state/yantra/threads.sqlite`: one row per Chat
