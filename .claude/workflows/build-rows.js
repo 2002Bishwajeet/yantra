@@ -22,6 +22,8 @@ const MAX_ROWS = A.maxRows ?? 8
 const PARALLEL = A.parallel ?? 3
 const DRY = !!A.dryRun
 const RETRY = A.retry || []
+// Y-854: rows the owner names skip the owner-ask hold; a hold exists to stop the loop choosing polish.
+const only = A.rows || null
 const REPO = '/home/biswa/Github/homelab/yantra'
 const WT_ROOT = `${REPO}/.claude/worktrees`
 const REPORT = `${REPO}/.claude/build-loop/${TODAY}.md`
@@ -209,7 +211,7 @@ Also skip: ${exclude.length ? exclude.join(', ') : 'nothing else'}.
 Also skip a row that an earlier report in ${REPO}/.claude/build-loop/ parked, unless its reason no longer holds on origin/main.${RETRY.length ? `\nThe owner asked to retry these parked rows, so they are eligible if nothing else rules them out: ${RETRY.join(', ')}. An open PR does not rule a retried row out: it continues on that PR's branch.` : ''}
 
 Priority, from CLAUDE.md §B7: 0 = a defect the owner or the box look found on the real box (the row quotes the owner, the walk or the box look), 1 = a row that milestone M18 (the daily driver) lists, 2 = closes or unblocks another open milestone, 3 = another defect or a red suite, 4 = a feature whose dependencies are done, 5 = debt. Ties go to the lower Y-number.
-Put each priority 0 or 1 row that is blocked only on the owner in owner_asks, with the exact step the owner takes and why. If owner_asks is not empty, return no row of priority 3 or higher in rows: move them to skipped with the reason "waits behind an owner ask".
+Put each priority 0 or 1 row that is blocked only on the owner in owner_asks, with the exact step the owner takes and why. If owner_asks is not empty, return no row of priority 3 or higher in rows: move them to skipped with the reason "waits behind an owner ask".${only ? ` The owner named these rows for this run, so that rule does not hold for them: ${only.join(', ')}.` : ''}
 For each eligible row give its size, its kind (rust-transport for ssh, tmux or socket code; rust; web; docs), its risk (security, hard or normal, as the schema says) and the files it will edit: read the code to find them, because a folder such as web/src blocks every other row in it. Put every row you rejected in skipped with one line of reason.`
 }
 
@@ -461,7 +463,6 @@ ${REVIEW_RULE}`,
 const attempted = new Set()
 const results = []
 const skipped = new Map()
-const only = A.rows || null
 
 phase('Look')
 const NO_LOOK = (skipped) => ({ looked: false, skipped, ask: '', box: '', findings: [], rows: [], pr: '' })
