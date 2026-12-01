@@ -70,7 +70,7 @@ The CLI and the daemon are **two callers of one library**, not a stack —
 [ADR-0012](adr/0012-the-cli-and-the-daemon-are-two-callers-of-one-library.md). `yantra` keeps working
 on a machine where `yantrad` was never started. **Nine verbs are the exceptions.** `yantra mcp`
 (Y-435) is the main agent's MCP server, and it calls `yantrad`'s `/api/tasks` to delegate work to
-another harness in its own git worktree
+another harness, or to Claude in a Chat thread (Y-849), in its own git worktree
 ([ADR-0033](adr/0033-other-harnesses-speak-acp-and-claude-delegates.md)). It also forwards
 the four room tools, `room_send`, `room_read`, `room_info` and `room_status`, to `/api/mcp`,
 where agents on two machines talk in a room and show their presence

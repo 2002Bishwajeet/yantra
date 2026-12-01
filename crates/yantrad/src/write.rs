@@ -496,7 +496,12 @@ where
             fleet: fleet.clone(),
         });
 
-    let tasks = crate::tasks::router(authoriser.clone(), fleet.closing.clone());
+    let tasks = crate::tasks::router(
+        authoriser.clone(),
+        fleet.closing.clone(),
+        fleet.chats.clone(),
+        fleet.store.clone(),
+    );
     let placement = crate::placement::router(authoriser.clone(), fleet.clone());
     let push = crate::push::router(authoriser.clone(), fleet.push.clone());
 
@@ -3140,11 +3145,24 @@ async fn removing<I: Inventory + Clone + Send + Sync + 'static>(
     let caller = allowed(&state.authoriser, &from, &headers).await?;
     idle(&state.fleet.chats, &name, &id)?;
     tracing::info!("thread remove {name} {id} for {}", caller.node);
-    let removed = commit::remove_for(&name, &id).await;
-    // A gone thread has no worktree left, so only its row goes (ADR-0045 decision 4).
-    let forgot = match &state.fleet.store {
+    remove_thread(state.fleet.store.as_ref(), &name, &id)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(refuse_commit)
+}
+
+/// Removes thread `id` of workspace `name` and its row. A gone thread has no
+/// worktree left, so only its row goes (ADR-0045 decision 4); `NoThread` is a
+/// thread with neither.
+pub(crate) async fn remove_thread(
+    store: Option<&Store>,
+    name: &str,
+    id: &str,
+) -> Result<(), commit::Failed> {
+    let removed = commit::remove_for(name, id).await;
+    let forgot = match store {
         Some(store) if matches!(removed, Ok(()) | Err(commit::Failed::NoThread { .. })) => {
-            store.remove(&name, &id).await.unwrap_or_else(|error| {
+            store.remove(name, id).await.unwrap_or_else(|error| {
                 tracing::warn!(
                     "thread remove {name} {id}: the store keeps it: {}",
                     chain(&error)
@@ -3155,9 +3173,8 @@ async fn removing<I: Inventory + Clone + Send + Sync + 'static>(
         _ => false,
     };
     match removed {
-        Ok(()) => Ok(StatusCode::NO_CONTENT),
-        Err(commit::Failed::NoThread { .. }) if forgot => Ok(StatusCode::NO_CONTENT),
-        Err(error) => Err(refuse_commit(error)),
+        Err(commit::Failed::NoThread { .. }) if forgot => Ok(()),
+        removed => removed,
     }
 }
 
@@ -3177,7 +3194,7 @@ fn idle(chats: &crate::chat::Registry, name: &str, id: &str) -> Result<(), Refus
 const NO_HEAD: &str =
     "the merge names no head; reload the dashboard, read the pull request again and confirm";
 
-fn refuse_commit(error: commit::Failed) -> Refused {
+pub(crate) fn refuse_commit(error: commit::Failed) -> Refused {
     Refused::Unlogged {
         status: from_commit(&error),
         said: chain(&error),

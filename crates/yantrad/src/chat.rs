@@ -108,7 +108,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, Uri};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::get;
 use serde::{Deserialize, Serialize};
@@ -670,7 +670,7 @@ fn not_logged_in(
 }
 
 /// `None` is Claude, which is not an ACP harness.
-fn name_of(harness: Option<Harness>) -> &'static str {
+pub(crate) fn name_of(harness: Option<Harness>) -> &'static str {
     harness.map_or("claude", Harness::name)
 }
 
@@ -1677,6 +1677,17 @@ pub enum Doing {
     Idle,
 }
 
+/// What a task reads of the thread the daemon started for it (Y-849).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    /// A turn runs, or one waits in the thread's queue.
+    pub busy: bool,
+    /// The assistant text of the running or the last turn, after its last tool call.
+    pub said: Option<String>,
+    /// How the last turn ended, and why a failed one failed.
+    pub ended: Option<(TurnState, Option<String>)>,
+}
+
 /// Every live keeper this daemon reads, shared by every socket and by the
 /// refresh pass that adopts keepers after a restart. It holds nothing on disk
 /// (ADR-0035 decision 13).
@@ -1750,6 +1761,8 @@ impl Held {
         let next = self.next.remove(&live.id).unwrap_or_default();
         if !next.is_empty() {
             live.publish(&QueueFrame::of(&live.id, &[]), None);
+            // [`Registry::turn`] counts a held turn as busy.
+            live.lock().bump();
         }
         next
     }
@@ -1837,7 +1850,33 @@ impl Registry {
         })
     }
 
-    /// Changes each time [`Self::activity`] may answer otherwise.
+    /// The turn of thread `thread` of `workspace`. `None` is a thread this
+    /// daemon holds no keeper for. Read from memory.
+    pub fn turn(&self, workspace: &str, thread: &str) -> Option<Turn> {
+        let id = format!("chat/{workspace}/{thread}");
+        let held = self.lock();
+        let state = held.lives.get(&id)?.lock();
+        Some(Turn {
+            busy: state.busy || held.next.contains_key(&id),
+            said: state.said.clone(),
+            ended: state.outcome.clone(),
+        })
+    }
+
+    /// Cancels the turn thread `thread` of `workspace` runs and drops the turns
+    /// held behind it, as a socket's `cancel` does. `false` is a thread this
+    /// daemon holds no keeper for.
+    pub fn cancel(&self, workspace: &str, thread: &str) -> bool {
+        let Some(live) = self.live(&format!("chat/{workspace}/{thread}")) else {
+            return false;
+        };
+        self.clear_next(&live);
+        live.command(Command::Cancel);
+        true
+    }
+
+    /// Changes each time [`Self::activity`] or [`Self::turn`]'s `busy` and
+    /// `ended` may answer otherwise.
     pub fn changed(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
@@ -1870,6 +1909,40 @@ impl Registry {
     #[cfg(test)]
     pub(crate) fn mark_reverting(&self, id: &str) {
         self.lock().reverting.insert(id.to_owned());
+    }
+
+    /// Ends the turn of the keeper [`Self::hold_for_test`] holds for `id`,
+    /// with `said` as its last message and as why a failed turn failed.
+    #[cfg(test)]
+    pub(crate) fn end_for_test(&self, id: &str, said: &str, state: TurnState) {
+        let Some(live) = self.live(id) else { return };
+        let event = |event| ThreadEvent {
+            thread_id: id.to_owned(),
+            cursor: None,
+            event,
+        };
+        live.event(&event(Event::ContentDelta(ContentDelta {
+            stream_kind: StreamKind::AssistantText,
+            delta: said.to_owned(),
+            item_id: None,
+        })));
+        live.event(&event(Event::TurnCompleted(
+            yantra_core::chat::TurnCompleted {
+                state,
+                stop_reason: None,
+                message: (state == TurnState::Failed).then(|| said.to_owned()),
+                duration_ms: None,
+            },
+        )));
+        live.set_busy(false);
+    }
+
+    /// Lets the keeper of thread `id` go, as an idle close does.
+    #[cfg(test)]
+    pub(crate) fn drop_for_test(&self, id: &str) {
+        if let Some(live) = self.live(id) {
+            self.forget(&live);
+        }
     }
 
     /// Marks thread `id` as reverting, unless a turn runs, starts, keeps its checkpoint or waits
@@ -2229,9 +2302,38 @@ struct Published {
     tool: Option<(String, String)>,
     /// [`Registry::changed`], once the registry holds this keeper.
     changed: Option<watch::Sender<u64>>,
+    /// The turn's assistant text since its last tool call, as `delegate`
+    /// keeps a task's last message, and whether a tool call has ended it.
+    said: Option<String>,
+    said_open: bool,
+    /// How the last turn ended and why a failed one failed, until the next starts.
+    outcome: Option<(TurnState, Option<String>)>,
 }
 
 impl Published {
+    /// Keeps what [`Registry::turn`] answers.
+    fn fold(&mut self, event: &Event) {
+        match event {
+            Event::TurnStarted => {
+                self.said = None;
+                self.said_open = false;
+                self.outcome = None;
+            }
+            Event::ContentDelta(delta) if delta.stream_kind == StreamKind::AssistantText => {
+                if !self.said_open {
+                    self.said = None;
+                    self.said_open = true;
+                }
+                self.said.get_or_insert_default().push_str(&delta.delta);
+            }
+            Event::ItemStarted(_) | Event::ItemUpdated(_) | Event::ItemCompleted(_) => {
+                self.said_open = false;
+            }
+            Event::TurnCompleted(done) => self.outcome = Some((done.state, done.message.clone())),
+            _ => {}
+        }
+    }
+
     fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
         self.since = busy.then(SystemTime::now);
@@ -2280,6 +2382,9 @@ impl Live {
                 diff: None,
                 tool: None,
                 changed: None,
+                said: None,
+                said_open: false,
+                outcome: None,
             }),
         });
         (live, received)
@@ -2351,6 +2456,7 @@ impl Live {
     }
 
     fn event(&self, event: &ThreadEvent) {
+        self.lock().fold(&event.event);
         match &event.event {
             Event::TurnCompleted(_) if event.cursor.is_none() => {
                 let mut state = self.lock();
@@ -3632,19 +3738,25 @@ async fn open<M: Machine>(
         )),
         Err(refusal) => {
             tracing::warn!("chat {name}: {} did not start", harness.name());
-            if let Err(said) = machine.remove(&place).await {
-                tracing::warn!("chat {name}: thread {id} stays: {said}");
-            }
-            if let Some((store, key)) = stored_as(machine.as_ref(), &place)
-                && let Err(error) = store.remove(&key.workspace, &key.thread).await
-            {
-                tracing::warn!(
-                    "chat {name}: the store keeps thread {id}: {}",
-                    chain(&error)
-                );
-            }
+            discard(machine.as_ref(), name, &place).await;
             Err(refusal)
         }
+    }
+}
+
+/// Removes a thread whose first agent never started, and its store row.
+async fn discard<M: Machine>(machine: &M, name: &str, place: &Place) {
+    let id = thread::name(place);
+    if let Err(said) = machine.remove(place).await {
+        tracing::warn!("chat {name}: thread {id} stays: {said}");
+    }
+    if let Some((store, key)) = stored_as(machine, place)
+        && let Err(error) = store.remove(&key.workspace, &key.thread).await
+    {
+        tracing::warn!(
+            "chat {name}: the store keeps thread {id}: {}",
+            chain(&error)
+        );
     }
 }
 
@@ -5023,6 +5135,105 @@ pub async fn start_home(
         Ok(Turned::Lost) => Err(busy().said),
         Err(refusal) => Err(refusal.said),
     }
+}
+
+/// Starts a thread in workspace `name` with `prompt`, for `start_task` with
+/// the Claude harness (Y-849), and answers where it works. The turn runs with
+/// no socket, as [`start_home`]'s does, and in `Supervised`: the daemon answers
+/// no request, and the owner answers each one in Chat.
+pub async fn start_task(registry: Registry, name: &str, prompt: String) -> Result<Place, String> {
+    start_in(&Arc::new(Fleet::of(name, registry)?), name, prompt).await
+}
+
+async fn start_in<M: Machine>(
+    machine: &Arc<M>,
+    name: &str,
+    prompt: String,
+) -> Result<Place, String> {
+    let id = thread::new_id().map_err(|error| chain(&error))?;
+    let place = machine.open(&id).await?;
+    tracing::info!("chat {name} opened thread {id} for a task");
+    bind(machine.as_ref(), name, &place).await;
+    titled(machine.as_ref(), name, &place, &prompt).await;
+    let turn = Next {
+        text: prompt,
+        mode: PermissionMode::Supervised,
+        interaction: Interaction::Build,
+        model: None,
+        effort: None,
+        context: None,
+        room: false,
+    };
+    let started = async {
+        // As in `begin`: a turn with no checkpoint before it could not be reverted.
+        within(machine.base(&place)).await?;
+        machine.registry().remember_mode(&place.id, turn.mode);
+        match claude_turn(machine, name, &place, turn, false).await {
+            Ok(Turned::Started(_)) => Ok(()),
+            Ok(Turned::Lost) => Err(busy().said),
+            Err(refusal) => Err(refusal.said),
+        }
+    };
+    if let Err(said) = started.await {
+        tracing::warn!("chat {name}: the task's turn did not start: {said}");
+        discard(machine.as_ref(), name, &place).await;
+        return Err(said);
+    }
+    Ok(place)
+}
+
+/// Sends a task's follow-up `prompt` to its thread `place` in workspace
+/// `name`, or holds it behind the turn that runs there, as a turn a person
+/// sends is held (Y-561). An agent sent it, so the turn runs at [`cap`] of the
+/// thread's last mode, as a room's does. A thread that reverts or stays busy
+/// is a 409, and a keeper that could not start is a 503.
+pub async fn steer_task(
+    registry: Registry,
+    name: &str,
+    place: Place,
+    prompt: String,
+) -> Result<(), Refused> {
+    let refused = |status, said| Refused::Verb { status, said };
+    let fleet =
+        Fleet::of(name, registry).map_err(|said| refused(StatusCode::SERVICE_UNAVAILABLE, said))?;
+    steer_in(&Arc::new(fleet), name, place, prompt)
+        .await
+        .map_err(|refusal| {
+            let status = if refusal.kind == Kind::Busy {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            refused(status, refusal.said)
+        })
+}
+
+async fn steer_in<M: Machine>(
+    machine: &Arc<M>,
+    name: &str,
+    place: Place,
+    prompt: String,
+) -> Result<(), Failure> {
+    if machine.registry().lock().reverting.contains(&place.id) {
+        return Err(elsewhere());
+    }
+    let next = Next {
+        text: prompt,
+        mode: cap(machine.registry().mode(&place.id).unwrap_or_default()),
+        interaction: Interaction::Build,
+        model: None,
+        effort: None,
+        context: None,
+        room: false,
+    };
+    let here = Here {
+        place,
+        harness: None,
+        session: None,
+    };
+    start_or_hold(machine, name, &here, next, false)
+        .await
+        .map(drop)
 }
 
 /// Removes home thread `id` on `machine`: its keeper, its journals and its
@@ -10396,6 +10607,195 @@ mod tests {
         assert_eq!(woke, Woke::Never, "so the room stops waking it");
         assert!(lock(&script.turns).is_empty());
         assert!(lock(&script.modes).is_empty());
+    }
+
+    /// A script whose registry tells `heard` each wait, with a store.
+    fn a_task_machine(script: Script) -> (Arc<Script>, Store, mpsc::UnboundedReceiver<Wait>) {
+        let (store, _) = crate::store::tests::scratch();
+        let (waits, heard) = mpsc::unbounded_channel();
+        let script = Arc::new(Script {
+            threads: vec![place()],
+            registry: Registry::telling(waits).storing(store.clone()),
+            ..script
+        });
+        (script, store, heard)
+    }
+
+    fn said_text(text: &str) -> Value {
+        json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+               "delta": {"type": "text_delta", "text": text}}})
+    }
+
+    /// Y-849: a task's thread runs with no socket in `default` mode. The
+    /// daemon answers no request; the owner is told once and answers in Chat.
+    #[tokio::test]
+    async fn a_task_thread_runs_supervised_and_only_the_owner_answers_its_request() {
+        let (script, store, mut heard) = a_task_machine(Script::default());
+        let started = start_in(&script, "web", "fix it".to_owned())
+            .await
+            .expect("the turn starts");
+        assert_eq!(started, place());
+        assert_eq!(*lock(&script.modes), [PermissionMode::Supervised]);
+        assert!(
+            lock(&script.commands)[0].contains("--permission-mode default"),
+            "{:?}",
+            lock(&script.commands)
+        );
+        assert_eq!(*lock(&script.checkpoints), 1, "checkpoint 0 is kept");
+        let row = store.get("web", THREAD).await.expect("a read");
+        assert_eq!(row.and_then(|row| row.title).as_deref(), Some("fix it"));
+
+        let mut claude = script.claude().await;
+        assert_eq!(prompt_of(&claude.heard().await.expect("a line")), "fix it");
+        claude
+            .say(json!({"type": "system", "subtype": "init"}))
+            .await;
+        claude.say(said_text("I will run it.")).await;
+        claude
+            .say(
+                json!({"type": "assistant", "message": {"id": "m1", "content": [
+                {"type": "tool_use", "id": "t-r1", "name": "Bash",
+                 "input": {"command": "cargo test"}}]}}),
+            )
+            .await;
+        claude.say(a_command("r1")).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), heard.recv()).await,
+            Ok(Some(Wait::new("web", THREAD, Phase::WaitingForApproval))),
+            "nobody is attached, so the owner is told"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "the daemon answers no request"
+        );
+        assert_eq!(
+            script.registry.turn("web", THREAD),
+            Some(Turn {
+                busy: true,
+                said: Some("I will run it.".to_owned()),
+                ended: None,
+            })
+        );
+
+        let (mut tab, _served) = connect(Arc::clone(&script), Some(THREAD));
+        while tab.next().await["type"] != "request.opened" {}
+        tab.send(json!({"type": "answer", "requestId": "r1", "decision": "accept"}));
+        let answer = claude.heard().await.expect("the answer");
+        assert_eq!(answer["response"]["response"]["behavior"], "allow");
+        claude.say(said_text("do")).await;
+        claude.say(said_text("ne")).await;
+        claude.say(ended()).await;
+        until_turn_over(&script).await;
+        assert_eq!(
+            script.registry.turn("web", THREAD),
+            Some(Turn {
+                busy: false,
+                said: Some("done".to_owned()),
+                ended: Some((TurnState::Completed, None)),
+            })
+        );
+        assert!(heard.try_recv().is_err(), "one wait, and a tab saw the end");
+    }
+
+    #[tokio::test]
+    async fn a_task_thread_whose_turn_cannot_start_is_removed_with_its_row() {
+        let (script, store, _heard) = a_task_machine(Script {
+            base_fails: true,
+            ..Script::default()
+        });
+        let refused = start_in(&script, "web", "fix it".to_owned()).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|said| said.contains("index.lock")),
+            "{refused:?}"
+        );
+        assert_eq!(*lock(&script.removed), 1, "the thread goes again");
+        assert_eq!(store.get("web", THREAD).await.expect("a read"), None);
+        assert!(lock(&script.modes).is_empty(), "no turn started");
+        assert_eq!(script.registry.turn("web", THREAD), None);
+
+        let (unreachable, _, _heard) = a_task_machine(Script {
+            unreachable: true,
+            ..Script::default()
+        });
+        let refused = start_in(&unreachable, "web", "fix it".to_owned()).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(*lock(&unreachable.removed), 0, "no thread was made");
+    }
+
+    /// A follow-up prompt waits for the running turn, as a person's does, and
+    /// a cancel drops it. With no turn running it starts one, capped.
+    #[tokio::test]
+    async fn a_task_steer_is_held_behind_the_running_turn_and_a_cancel_drops_it() {
+        let (script, _store, _heard) = a_task_machine(Script::default());
+        start_in(&script, "web", "fix it".to_owned())
+            .await
+            .expect("the turn starts");
+        let mut claude = script.claude().await;
+        claude.heard().await.expect("the prompt");
+        claude
+            .say(json!({"type": "system", "subtype": "init"}))
+            .await;
+
+        steer_in(&script, "web", place(), "and the docs".to_owned())
+            .await
+            .expect("held");
+        claude.say(ended()).await;
+        assert_eq!(
+            prompt_of(&claude.heard().await.expect("a line")),
+            "and the docs"
+        );
+        assert_eq!(
+            script.registry.turn("web", THREAD).map(|turn| turn.busy),
+            Some(true)
+        );
+
+        steer_in(&script, "web", place(), "never sent".to_owned())
+            .await
+            .expect("held");
+        assert!(script.registry.cancel("web", THREAD));
+        let interrupt = claude.heard().await.expect("a line");
+        assert_eq!(interrupt["request"]["subtype"], "interrupt", "{interrupt}");
+        claude
+            .say(json!({"type": "result", "subtype": "error_during_execution", "is_error": true}))
+            .await;
+        until_turn_over(&script).await;
+        let turn = script.registry.turn("web", THREAD).expect("held");
+        assert!(!turn.busy, "the held prompt went with the cancel: {turn:?}");
+        assert_eq!(
+            turn.ended.map(|(state, _)| state),
+            Some(TurnState::Cancelled)
+        );
+
+        // The owner raised the thread's mode in Chat; an agent's steer stays capped.
+        script
+            .registry
+            .remember_mode(&place().id, PermissionMode::FullAccess);
+        steer_in(&script, "web", place(), "again".to_owned())
+            .await
+            .expect("sent");
+        let mut lines = Vec::new();
+        while lines
+            .last()
+            .is_none_or(|line: &Value| line["type"] != "user")
+        {
+            lines.push(claude.heard().await.expect("a line"));
+        }
+        assert!(
+            lines
+                .iter()
+                .all(|line| line["request"]["mode"] != "bypassPermissions"),
+            "{lines:?}"
+        );
+        assert_eq!(script.journal().mode, Some(PermissionMode::AutoAcceptEdits));
+        assert!(!script.registry.cancel("web", "ffff0000"), "no such thread");
+
+        script.registry.lock().reverting.insert(place().id);
+        let refused = steer_in(&script, "web", place(), "later".to_owned()).await;
+        assert_eq!(refused.map_err(|refusal| refusal.kind), Err(Kind::Busy));
     }
 
     /// Until the turn's checkpoint is kept.
