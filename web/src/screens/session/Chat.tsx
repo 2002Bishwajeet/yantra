@@ -139,6 +139,9 @@ function mentionItems(
   }))
 }
 
+/** `/name` opens the message. A path such as `/etc/hosts` is no command. */
+const OPENS_WITH_COMMAND = /^\/[^\s/]+(\s|$)/
+
 /** An ACP agent sends its commands once its session opens, which is on the first turn. */
 const NO_COMMANDS_YET = 'The commands appear after the agent’s first reply.'
 
@@ -305,6 +308,7 @@ export function Chat(props: ChatProps) {
   const text = compose(draft)
 
   // Y-858: a Claude turn takes a message as it runs. `steer` false holds it for the turn's end.
+  // A command is held too: Claude expands it only where it opens a turn, and reads it as text in one that runs.
   const sendWords = (words: string, steer = true) => {
     const out = compose(words)
     if (out === '' || uploading) return
@@ -318,7 +322,7 @@ export function Chat(props: ChatProps) {
       claude ? model : null,
       claude ? effort : null,
       length,
-      steer && claude && busy,
+      steer && claude && busy && !OPENS_WITH_COMMAND.test(words.trim()),
     )
     if (sent) {
       lastSent.current = words.trim()

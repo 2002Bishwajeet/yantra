@@ -29,7 +29,9 @@
 //! 3. A line with a `uuid` also gets `command_lifecycle` lines: `command_uuid`
 //!    and a `state` of `queued`, `started`, `completed` or `cancelled`.
 //! 4. A line that arrives after the last tool result opens its own turn after
-//!    the `result`: `init`, the copy, `result`. Claude does this itself.
+//!    the `result`: `init`, the copy, `result`. Claude does this itself, 10 ms
+//!    after the turn ended in the recorded run, so nothing sent at the
+//!    `result` reaches Claude before that turn opens.
 //! 5. `cancel_async_message` with `message_uuid` removes a line Claude has not
 //!    read yet, and answers `{cancelled: true}`.
 //! 6. `interrupt` leaves a line in flight queued, and Claude then opens a turn

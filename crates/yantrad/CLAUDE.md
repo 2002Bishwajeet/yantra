@@ -954,11 +954,15 @@ a keeper on its machine ([`keep.rs`](../yantra-core/src/keep.rs)): the tmux sess
   - The message asks for a mode, plan, model, effort or context length the turn does not run with.
 
   A turn that ends first leaves the line to Claude, which opens the next turn for it. That turn
-  is handled as a wake turn is. While a line is in flight, the thread starts no other turn and no
-  revert, the queue waits, and the keeper does not close for idle or for half its cap. `cancel`
-  sends `cancel_async_message` for each line in flight, before the interrupt. A keeper that ends
-  gives its lines in flight to the next keeper, before the queue. A room's prompt and
-  `chat::steer_task` never steer.
+  is handled as a wake turn is. Claude opens it about 10 ms after the `result` and edits the tree,
+  so an unsend at the `result` comes too late and a capture then would hold a mixed tree. So the
+  turn that ended keeps no checkpoint and sends no diff, and the next turn's checkpoint and diff
+  hold both turns. The keeper decides this from `Live`'s `steering`, which is as of the event it
+  handles; the session's own list can be ahead. While a line is in flight, the thread starts no
+  other turn and no revert, the queue waits, and the keeper does not close for idle or for half
+  its cap. `cancel` sends `cancel_async_message` for each line in flight, before the interrupt. A
+  keeper that ends gives its lines in flight to the next keeper, before the queue. A room's
+  prompt and `chat::steer_task` never steer.
 - **One task reads a keeper.** A task claims the thread before it starts or adopts a keeper. The
   claim goes however the task ends, and a keeper started under a claim that no task took is
   killed. A tab that attaches during a start waits for it. A keeper that a failed start left is
@@ -1016,7 +1020,8 @@ The rules from before the keeper still hold:
 - **Each turn ends in a checkpoint** (Y-448, [`checkpoint`](../yantra-core/src/checkpoint.rs)).
   Before a turn starts, the route keeps checkpoint 0 if the thread has none, and a turn without it
   does not start. When a turn ends, the keeper's task keeps the tree and sends
-  `turn.diff.updated{turn, unifiedDiff, truncated}`, whether a socket is attached or not.
+  `turn.diff.updated{turn, unifiedDiff, truncated}`, whether a socket is attached or not. The one
+  exception is a Claude turn that ends with a steered line in flight (Y-858, above).
   `revert{turn}` puts the files back as checkpoint `turn` kept them and answers
   `thread.reverted{turn}`; it is `badFrame` with no thread, and `busy` while a turn starts, runs,
   keeps its checkpoint or waits in the queue (Y-542, Y-561). While a revert runs, no keeper

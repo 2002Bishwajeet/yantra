@@ -46,7 +46,9 @@
 //! reads it at its next tool result and writes it back there, and that copy is
 //! the `content.delta` the browser draws. Until then the text is in the
 //! [`QueueFrame`]'s `steering`. A turn that ends first leaves the line to
-//! Claude, which opens the next turn for it. The message is queued instead when
+//! Claude, which opens the next turn for it at once. So the turn that ended
+//! keeps no checkpoint, and the next turn's checkpoint and diff hold both
+//! turns. The message is queued instead when
 //! the thread is not Claude's, no turn is open, this `claude` writes no line
 //! back, or the message asks for a mode, model, effort or context length the
 //! turn does not run with. `cancel` unsends each line Claude has not read.
@@ -4388,7 +4390,15 @@ async fn keep_claude<M: Machine>(
                     if !live.lock().closing {
                         kill_at = None;
                     }
-                    claude_turn_ended(machine.as_ref(), &name, &place, &live, failed).await;
+                    // Claude opens the next turn at once for a line it has not read, and edits
+                    // the tree. So this turn keeps no checkpoint, and that turn's holds both.
+                    // `live` has the lines as of this event; the session may be ahead of it.
+                    let follows = !live.steering().is_empty();
+                    if follows {
+                        live.set_busy(false);
+                    } else {
+                        claude_turn_ended(machine.as_ref(), &name, &place, &live, failed).await;
+                    }
                     // A keeper with background work waits for it (ADR-0041 decision 9).
                     // A running claude may not see a later /login, so the
                     // turn after one starts a new claude (Y-815).
@@ -4408,8 +4418,7 @@ async fn keep_claude<M: Machine>(
                         tracing::info!("chat {name}: {why}, so the keeper is replaced");
                         close_claude(&claude, &mut kill_at);
                     }
-                    // Claude opens the next turn itself for a line it has not read.
-                    if claude.session.steering().is_empty() {
+                    if !follows {
                         claude_next(machine.as_ref(), &name, &place, &live, &mut claude).await;
                     }
                     quiet = tokio::time::Instant::now();
@@ -10843,6 +10852,8 @@ mod tests {
 
     /// Fact 4: Claude opens the next turn for a line the turn did not read.
     /// Until that turn ends, the thread starts no other turn and no revert.
+    /// Claude edits the tree at once, so the turn that ended keeps no
+    /// checkpoint, and the next turn's checkpoint holds both.
     #[tokio::test]
     async fn steer_a_turn_that_ends_first_leaves_the_message_to_claudes_next_turn() {
         let script = Arc::new(Script::default());
@@ -10850,8 +10861,9 @@ mod tests {
         let (mut tab, mut claude) = a_turn_in_a_tool(&script, turn, true).await;
         let sent = steered(&mut tab, &mut claude, "use the new name").await;
         claude.say(ended()).await;
-        through(&mut tab, "turn.diff.updated").await;
+        through(&mut tab, "turn.completed").await;
 
+        // The next frame is the queue's, so no diff was sent for the turn that ended.
         assert_eq!(
             tab.next_after(json!({"type": "turn", "text": "then the docs"}))
                 .await,
@@ -10868,6 +10880,7 @@ mod tests {
                 .is_err(),
             "the daemon writes nothing for the line in flight"
         );
+        assert_eq!(*lock(&script.checkpoints), 1, "checkpoint 0 alone");
 
         claude
             .say(json!({"type": "system", "subtype": "init"}))
@@ -10877,12 +10890,64 @@ mod tests {
         assert_eq!(tab.next().await["payload"]["delta"], "use the new name");
         assert_eq!(tab.next().await, queue(&["then the docs"]));
         claude.say(ended()).await;
+        let kept = through(&mut tab, "turn.diff.updated").await;
+        assert_eq!(kept[kept.len() - 1]["payload"]["turn"], 1, "{kept:?}");
+        assert_eq!(*lock(&script.checkpoints), 2, "one for both turns");
         assert_eq!(until_prompt(&mut tab).await["delta"], "then the docs");
         assert_eq!(
             prompt_of(&claude.heard().await.expect("a line")),
             "then the docs"
         );
         assert_eq!(lock(&script.modes).len(), 1, "one process");
+    }
+
+    /// Claude opens that turn about 10 ms after the `result`, so the daemon can
+    /// read both together. The turn that ended still keeps no checkpoint.
+    #[tokio::test]
+    async fn steer_a_turn_claude_has_opened_already_is_not_checkpointed_under_it() {
+        let script = Arc::new(Script::default());
+        let turn = json!({"type": "turn", "text": "fix the test"});
+        let (mut tab, mut claude) = a_turn_in_a_tool(&script, turn, true).await;
+        let sent = steered(&mut tab, &mut claude, "use the new name").await;
+        tab.send(json!({"type": "turn", "text": "then the docs"}));
+        assert_eq!(
+            tab.next().await,
+            queue_with(&["then the docs"], &["use the new name"])
+        );
+        let together = [
+            ended(),
+            json!({"type": "system", "subtype": "init"}),
+            copied(&sent),
+        ];
+        claude
+            .0
+            .says
+            .write_all(&lines(&together))
+            .await
+            .expect("the pipe writes");
+
+        let frames = through(&mut tab, "queue").await;
+        let kinds: Vec<&str> = frames
+            .iter()
+            .filter_map(|frame| frame["type"].as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["turn.completed", "turn.started", "content.delta", "queue"],
+            "no diff under Claude's own turn"
+        );
+        assert_eq!(*lock(&script.checkpoints), 1, "checkpoint 0 alone");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), claude.heard())
+                .await
+                .is_err(),
+            "the queue waits for Claude's own turn"
+        );
+
+        claude.say(ended()).await;
+        let kept = through(&mut tab, "turn.diff.updated").await;
+        assert_eq!(kept[kept.len() - 1]["payload"]["turn"], 1, "{kept:?}");
+        assert_eq!(until_prompt(&mut tab).await["delta"], "then the docs");
     }
 
     /// A claude that ends, or whose stdin is gone, leaves what it did not

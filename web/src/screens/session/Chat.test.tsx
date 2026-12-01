@@ -1737,6 +1737,28 @@ describe('the composer', () => {
     expect(screen.getByLabelText<HTMLTextAreaElement>('Message Claude in yantra-web').value).toBe('')
   })
 
+  it('holds a typed command for the end of a running Claude turn, where Claude expands it (Y-858)', async () => {
+    await open()
+    type('run the tests')
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    say(started())
+    say(of('turn.started'))
+    await settled(() => screen.getByRole('button', { name: 'Stop Claude' }))
+    const sent = async (text: string, n: number) => {
+      type(text)
+      fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+      await settled(() => expect(frames()).toHaveLength(n + 1))
+      return frames()[n]
+    }
+    // Send would put these into the turn as plain text, and the command would never run.
+    expect(await sent('/compact', 1)).toEqual({ type: 'turn', text: '/compact', mode: 'supervised' })
+    expect(await sent('  /review 42', 2)).toEqual({ type: 'turn', text: '/review 42', mode: 'supervised' })
+    // A path is no command, and neither is a slash later in the message.
+    const path = { type: 'turn', text: '/etc/hosts is wrong', mode: 'supervised', steer: true }
+    expect(await sent('/etc/hosts is wrong', 3)).toEqual(path)
+    expect(await sent('run /compact', 4)).toEqual({ type: 'turn', text: 'run /compact', mode: 'supervised', steer: true })
+  })
+
   it('offers an ACP turn Queue only, since only Claude takes a message as it runs (Y-858)', async () => {
     await open()
     say(started('opencode'))
