@@ -75,6 +75,7 @@ import type {
   Connection,
   Device,
   Event,
+  Guest,
   GuestInvite,
   GuestInvited,
   GuestJoin,

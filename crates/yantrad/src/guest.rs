@@ -16,7 +16,7 @@ use std::time::Instant;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use yantra_core::inventory::Inventory;
 use yantra_multiplayer::lease::{self, Cap, Identity, Lease};
@@ -24,7 +24,7 @@ use yantra_multiplayer::room::Thread;
 
 use crate::heartbeat::Fleet;
 use crate::passkey;
-use crate::write::{self, Authoriser, Peer, Refused, allowed, chain};
+use crate::write::{self, Authoriser, Peer, Refused, allowed, chain, reading};
 
 pub type Leases = Arc<Mutex<lease::Leases>>;
 
@@ -53,6 +53,10 @@ where
         .route(
             "/workspaces/{name}/threads/{thread}/invite",
             post(invite::<I>),
+        )
+        .route(
+            "/workspaces/{name}/threads/{thread}/guests",
+            get(guests::<I>),
         )
         .route("/guests/{id}", delete(end::<I>))
         .route("/guest/join", post(join::<I>))
@@ -210,6 +214,41 @@ async fn invite<I: Inventory + Clone + Send + Sync + 'static>(
     Ok((StatusCode::CREATED, Json(made)).into_response())
 }
 
+/// One link or one visit, as the owner's page reads it. The times are whole
+/// seconds, and it holds no code and no token.
+#[derive(serde::Serialize)]
+struct Guest {
+    id: String,
+    opened: bool,
+    since: u64,
+    left: u64,
+}
+
+impl From<lease::Guest> for Guest {
+    fn from(guest: lease::Guest) -> Self {
+        Self {
+            id: guest.id,
+            opened: guest.opened,
+            since: guest.since.as_secs(),
+            left: guest.left.as_secs(),
+        }
+    }
+}
+
+/// Who holds a link or a visit to one thread. It reads memory only, so a
+/// thread that nobody was invited to is an empty list and never a 404.
+async fn guests<I: Inventory + Clone + Send + Sync + 'static>(
+    State(state): State<Door<I>>,
+    ConnectInfo(from): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    Path((workspace, thread)): Path<(String, String)>,
+) -> Result<Json<Vec<Guest>>, Refused> {
+    reading(&state.authoriser, &from, &headers).await?;
+    let thread = Thread { workspace, thread };
+    let seen = lock(&state.fleet.guests).on(&thread, now());
+    Ok(Json(seen.into_iter().map(Guest::from).collect()))
+}
+
 /// *End*: the lease is gone, or the link when nobody opened it.
 async fn end<I: Inventory + Clone + Send + Sync + 'static>(
     State(state): State<Door<I>>,
@@ -270,8 +309,8 @@ async fn heartbeat<I: Inventory + Clone + Send + Sync + 'static>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The invite's answer and the two bodies the browser writes, for the check
-/// in [`crate::contract`].
+/// The invite's answer, the list and the two bodies the browser writes, for
+/// the check in [`crate::contract`].
 #[cfg(test)]
 pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> {
     vec![
@@ -288,6 +327,24 @@ pub(crate) fn answers() -> Vec<(&'static str, &'static str, serde_json::Value)> 
                 url: "https://hub.example.ts.net:8443/join/fedcba9876543210fedcba9876543210"
                     .to_owned(),
             }),
+        ),
+        (
+            "guests",
+            "Guest[]",
+            serde_json::json!([
+                Guest {
+                    id: "0123456789abcdef0123456789abcdef".to_owned(),
+                    opened: true,
+                    since: 720,
+                    left: 13_680,
+                },
+                Guest {
+                    id: "89abcdef0123456789abcdef01234567".to_owned(),
+                    opened: false,
+                    since: 60,
+                    left: 1740,
+                },
+            ]),
         ),
         (
             "guestJoin",

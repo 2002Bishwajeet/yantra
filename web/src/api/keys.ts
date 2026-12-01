@@ -23,6 +23,8 @@ export const keys = {
     ['workspaces', name, 'mentions', thread, harness] as const,
   threadSearch: (q: string) => ['thread-search', q] as const,
   threadStates: (name: string) => ['workspaces', name, 'thread-states'] as const,
+  /** Who holds a guest link or a visit to one thread (ADR-0048). */
+  guests: (name: string, thread: string) => ['workspaces', name, 'guests', thread] as const,
   commands: (name: string, thread: string | null, harness: string) =>
     ['workspaces', name, 'commands', thread, harness] as const,
   /** Rooted apart from `machines`: the sweep's prefix invalidation must not reread the store. */

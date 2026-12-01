@@ -1156,6 +1156,11 @@ cookie.
   is `write::dashboard_origin` and `/join/<code>`. Other hours are **400**. A thread with no row in
   the thread store is **404**, and the route never asks ssh. An origin the daemon does not know yet
   is **503**. A home thread has no invite route.
+- **`GET /api/workspaces/{name}/threads/{thread}/guests` lists who holds a link or a visit** (Y-845),
+  behind `reading()`. The answer is **200** `[{id, opened, since, left}]`, the oldest first, with
+  both times in whole seconds. `opened` is `false` for a link that nobody opened. It reads memory
+  only, so a thread with no guest is `[]`, and so is a thread the store has not seen. It holds no
+  code and no token.
 - **`DELETE /api/guests/{id}` is *End***, behind `allowed()`. It ends the lease, or the link when
   nobody opened it, and answers **204**. An id that names neither is **404**.
 - **A `POST` opens a link, and a `GET` never does.** A chat app fetches a link's preview from the
@@ -1177,9 +1182,10 @@ cookie.
 - **The invite and *End* have no CLI verb yet**, and
   [ADR-0012](../../docs/adr/0012-the-cli-and-the-daemon-are-two-callers-of-one-library.md) asks for
   one. This is an open gap and not a decision, as it is for a chat turn.
-- **The invite's answer and both bodies are in the contract.** `guest::answers()` gives
-  `contract.rs` the `{id, url}` answer and the `{hours}` and `{code}` bodies. `web/src/api.ts` types
-  them as `GuestInvited`, `GuestInvite` and `GuestJoin`. No page reads them yet.
+- **The invite's answer, the list and both bodies are in the contract.** `guest::answers()` gives
+  `contract.rs` the `{id, url}` answer, the list, and the `{hours}` and `{code}` bodies.
+  `web/src/api.ts` types them as `GuestInvited`, `Guest[]`, `GuestInvite` and `GuestJoin`.
+  `web/src/multiplayer/` reads the invite, the list and *End* (Y-845).
 - The tests are in `main.rs`, over the whole `app` and the real gate, with a paused clock.
 
 ## The dashboard's types are checked against these routes, not trusted to match

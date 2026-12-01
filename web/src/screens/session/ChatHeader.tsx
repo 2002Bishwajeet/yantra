@@ -8,12 +8,13 @@
 import { useEffect, useId, useRef, useState, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { ChevronDown, Diff, Plus, SquareTerminal } from 'lucide-react'
+import { ChevronDown, Diff, Plus, SquareTerminal, UserPlus } from 'lucide-react'
 import type { ChatTarget } from '@/api/chat'
 import { useGithub, useGithubReadiness } from '@/api/hooks'
 import { useThreads } from '@/api/mutations'
 import { useThreadStates } from '@/api/queries'
 import { grant } from '@/lib/github'
+import { Guests, type GuestSheet } from '@/multiplayer/Guests'
 import { ConnectSheet } from '@/screens/settings/ConnectSheet'
 import { useTick } from '@/useTick'
 import { EmptyState } from '@/m3/empty-state/EmptyState'
@@ -105,6 +106,7 @@ function WorkspaceHeader(props: ChatHeaderProps & { workspace: string }) {
   // The daemon's per-thread PR reason names the CLI when no grant is held, so the menu says it once and offers the sign-in (Y-753).
   const unconnected = grant(useGithub().data, useGithubReadiness()).kind === 'none'
   const [connecting, setConnecting] = useState(false)
+  const [guestSheet, setGuestSheet] = useState<GuestSheet>(null)
 
   useRegisterLoopCommands(into === null ? [] : [{ id: 'diff', disabled: false, reason: null }], () => diff.onToggle())
   if (into === null) return null
@@ -223,12 +225,20 @@ function WorkspaceHeader(props: ChatHeaderProps & { workspace: string }) {
               </div>
             ) : null}
             <MenuSeparator />
+            {/* A home chat has no invite route, and neither has a chat that the daemon has not named. */}
+            {thread ? (
+              <MenuItem onClick={() => setGuestSheet('invite')}>
+                <UserPlus aria-hidden="true" />
+                Invite a guest
+              </MenuItem>
+            ) : null}
             <MenuItem closeOnClick={false} disabled={threads.isPending} onClick={() => mutate()}>
               Refresh threads
             </MenuItem>
           </MenuPopup>
         </Menu>
       </nav>
+      {thread ? <Guests onSheet={setGuestSheet} sheet={guestSheet} thread={thread} warm={open} workspace={workspace} /> : null}
       {/* An icon, as T3 Code draws it: a labelled button wraps the desktop header onto two lines. */}
       <IconButton
         aria-describedby={thread && !readOnly ? undefined : noTerminal}

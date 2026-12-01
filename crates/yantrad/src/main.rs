@@ -1345,6 +1345,7 @@ mod tests {
     }
 
     const INVITE: &str = "/api/workspaces/web/threads/a/invite";
+    const GUESTS: &str = "/api/workspaces/web/threads/a/guests";
     const JOIN: &str = "/api/guest/join";
     const BEAT: &str = "/api/guest/heartbeat";
     const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1611,6 +1612,7 @@ mod tests {
                 ("GET", "/api/workspaces"),
                 ("GET", "/api/rooms"),
                 ("POST", INVITE),
+                ("GET", GUESTS),
                 ("DELETE", end.as_str()),
                 ("POST", "/api/guest"),
             ] {
@@ -1624,6 +1626,111 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The list the owner's page reads at `path`, as JSON and as its text.
+    async fn guests(app: &Router, cookie: &str, path: &str) -> (Vec<serde_json::Value>, String) {
+        let (status, body) = send(app, "GET", path, &[("cookie", cookie)]).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        (serde_json::from_str(&body).expect("a JSON list"), body)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_guest_list_holds_each_link_and_visit_of_one_thread() {
+        let (passkeys, owner) = signed_in();
+        let app = hosted(&passkeys).await;
+        let other = "/api/workspaces/web/threads/b/guests";
+        assert!(guests(&app, &owner, GUESTS).await.0.is_empty());
+
+        let (id, code) = invited(&app, &owner, 4).await;
+        tokio::time::advance(MINUTE).await;
+        let (seen, body) = guests(&app, &owner, GUESTS).await;
+        assert_eq!(
+            seen,
+            [serde_json::json!({ "id": id, "opened": false, "since": 60, "left": 1740 })],
+            "a link nobody opened"
+        );
+        assert!(!body.contains(&code), "{body}");
+
+        let guest = joined(&app, &code).await;
+        let token = guest.split('=').nth(1).expect("a token");
+        tokio::time::advance(2 * MINUTE).await;
+        let (seen, body) = guests(&app, &owner, GUESTS).await;
+        assert_eq!(
+            seen,
+            [serde_json::json!({ "id": id, "opened": true, "since": 120, "left": 4 * 3600 - 120 })],
+            "a visit, counted from the join"
+        );
+        assert!(!body.contains(&code) && !body.contains(token), "{body}");
+
+        assert!(
+            guests(&app, &owner, other).await.0.is_empty(),
+            "another thread"
+        );
+        let nobody = "/api/workspaces/web/threads/nosuch/guests";
+        assert!(
+            guests(&app, &owner, nobody).await.0.is_empty(),
+            "a thread the store has not seen"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_leaves_the_list_at_end_at_the_cap_and_after_silence() {
+        let (app, owner, id, _) = visited().await;
+        let (link, _) = invited(&app, &owner, 1).await;
+        let ids = |seen: Vec<serde_json::Value>| -> Vec<String> {
+            let id = |entry: &serde_json::Value| entry["id"].as_str().map(str::to_owned);
+            seen.iter().filter_map(id).collect()
+        };
+        let listed = ids(guests(&app, &owner, GUESTS).await.0);
+        assert_eq!(listed.len(), 2, "the visit and the link: {listed:?}");
+
+        let end = format!("/api/guests/{link}");
+        let (status, body) = send(&app, "DELETE", &end, &[("cookie", &owner)]).await;
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(ids(guests(&app, &owner, GUESTS).await.0), [id]);
+
+        tokio::time::advance(5 * MINUTE).await;
+        assert!(
+            guests(&app, &owner, GUESTS).await.0.is_empty(),
+            "5 minutes with no heartbeat"
+        );
+
+        let (capped, code) = invited(&app, &owner, 1).await;
+        let guest = joined(&app, &code).await;
+        for _ in 0..14 {
+            tokio::time::advance(4 * MINUTE).await;
+            beat(&app, THEIRS, &guest).await;
+        }
+        assert_eq!(ids(guests(&app, &owner, GUESTS).await.0), [capped]);
+        tokio::time::advance(4 * MINUTE).await;
+        assert!(
+            guests(&app, &owner, GUESTS).await.0.is_empty(),
+            "the cap, whatever the heartbeat"
+        );
+    }
+
+    /// The list is the owner's: a read-only session reads it, and nobody else.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_owner_reads_the_guests_of_a_thread() {
+        let (passkeys, owner) = signed_in();
+        let minted = passkeys.mint_agent("web");
+        let bearer = format!("Bearer {}", minted.token);
+        let app = hosted(&passkeys).await;
+        let walk = "/api/sessions/read/walk";
+        let (_, body) = send(&app, "POST", walk, &[("cookie", &owner)]).await;
+        let made: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        let token = made["token"].as_str().expect("a token");
+        let reader = format!("{}={token}", passkey::COOKIE);
+        invited(&app, &owner, 1).await;
+
+        let (status, body) = send_from(&app, PHONE, "GET", GUESTS, &[], None).await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED, "{body}");
+        let agent = [("authorization", bearer.as_str())];
+        let (status, body) = send_from(&app, PHONE, "GET", GUESTS, &agent, None).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+
+        assert_eq!(guests(&app, &reader, GUESTS).await.0.len(), 1);
     }
 
     /// A link preview is a `GET` from the sender's phone, so it must spend nothing.

@@ -17,6 +17,8 @@ afterEach(() => {
 let reads: string[] = []
 let live: [number, unknown] = [200, []]
 let connection: [number, unknown] = [200, contract.github]
+/** Who holds a guest link or a visit to the open thread (Y-845). */
+let guests: [number, unknown] = [200, []]
 
 function daemon(...replies: [number, unknown][]) {
   const asked: string[] = []
@@ -24,6 +26,7 @@ function daemon(...replies: [number, unknown][]) {
   reads = []
   live = [200, []]
   connection = [200, contract.github]
+  guests = [200, []]
   // A thread with an open PR draws Checks, which reads the form factor; jsdom has no `matchMedia`.
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: true, media: query, addEventListener() {}, removeEventListener() {} }))
   vi.stubGlobal(
@@ -31,6 +34,7 @@ function daemon(...replies: [number, unknown][]) {
     vi.fn((path: string, init?: RequestInit) => {
       if (path === '/api/github') return Promise.resolve(answer(...connection))
       if (path === '/api/readiness/github') return Promise.resolve(answer(200, contract.githubReadiness))
+      if (path.endsWith('/guests')) return Promise.resolve(answer(...guests))
       if (!init?.method || init.method === 'GET') {
         reads.push(path)
         return Promise.resolve(answer(...live))
@@ -102,6 +106,65 @@ describe('prMark', () => {
       ['Active', 3],
       ['Finished', 2],
     ])
+  })
+})
+
+describe('a guest on the thread (Y-845)', () => {
+  const THREAD = '1a1b2c3d4e5f6a7b'
+
+  it('offers Invite a guest in the thread menu once the daemon has named the thread, and not before', async () => {
+    daemon([200, contract.threads])
+    const first = await show({ urlThread: THREAD })
+    await openMenu()
+    expect(screen.getByRole('menuitem', { name: 'Refresh threads' })).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: 'Invite a guest' })).toBeNull()
+    first.unmount()
+
+    await show({ thread: THREAD })
+    await openMenu()
+    expect(screen.getByRole('menuitem', { name: 'Invite a guest' })).toBeTruthy()
+  })
+
+  it('opens the invite sheet from the menu, with the cap choice', async () => {
+    daemon([200, contract.threads])
+    await show({ thread: THREAD })
+    await openMenu()
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Invite a guest' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Invite a guest' })
+    expect(within(sheet).getAllByRole('radio').map((one) => one.textContent)).toEqual(['1 h', '4 h', '8 h'])
+    expect(within(sheet).getByRole('button', { name: 'Make link' })).toBeTruthy()
+  })
+
+  it('draws no guests button while nobody holds a link or a visit', async () => {
+    const asked = daemon([200, contract.threads])
+    await show({ thread: THREAD })
+    await waitFor(() => expect(asked).toHaveLength(1))
+    await screen.findByRole('button', { name: 'Diff' })
+    expect(screen.queryByRole('button', { name: /^Guests/ })).toBeNull()
+  })
+
+  it('asks for no guests before the daemon has named the thread', async () => {
+    const asked = daemon([200, contract.threads])
+    guests = [200, contract.guests]
+    await show({ urlThread: THREAD })
+    await waitFor(() => expect(asked).toHaveLength(1))
+    expect(screen.queryByRole('button', { name: /^Guests/ })).toBeNull()
+    expect(vi.mocked(fetch).mock.calls.some(([path]) => String(path).endsWith('/guests'))).toBe(false)
+  })
+
+  it('counts each link and each visit on the header button, and opens the panel', async () => {
+    daemon([200, contract.threads])
+    guests = [200, contract.guests]
+    await show({ thread: THREAD })
+    const button = await screen.findByRole('button', { name: /^Guests\s*1 watching, 1 link not opened$/ })
+    expect(button.querySelector('.m3-badge')?.textContent).toContain('2')
+    expect(vi.mocked(fetch).mock.calls.map(([path]) => path)).toContain(`/api/workspaces/site/threads/${THREAD}/guests`)
+
+    fireEvent.click(button)
+    const panel = await screen.findByRole('dialog', { name: 'Guests' })
+    expect(await within(panel).findByText('Driving')).toBeTruthy()
+    expect(within(panel).getByText('Watching')).toBeTruthy()
+    expect(within(panel).getAllByRole('button', { name: /^End the / })).toHaveLength(2)
   })
 })
 

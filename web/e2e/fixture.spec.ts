@@ -156,3 +156,23 @@ test('freshdefect refuses a re-check of a machine no workspace names', async ({ 
   expect(refused.status()).toBe(404)
   expect(await refused.text()).toBe('no workspace names a machine called `macbook`')
 })
+
+test('a guest link is on the next read of its thread, and End takes it away', async ({ request }) => {
+  const thread = `${api}/workspaces/yantra-web/threads/1a2b3c4d`
+  const before = await (await request.get(`${thread}/guests`, under('guests'))).json()
+  expect(before.map((one: { opened: boolean }) => one.opened)).toEqual([true, false])
+  expect(await (await request.get(`${thread}/guests`, under('busy'))).json()).toEqual([])
+
+  const refused = await request.post(`${thread}/invite`, { ...under('guests'), data: { hours: 2 } })
+  expect(refused.status()).toBe(400)
+  const made = await request.post(`${thread}/invite`, { ...under('guests'), data: { hours: 4 } })
+  expect(made.status()).toBe(201)
+  const { id, url } = await made.json()
+  expect(url).toContain('/join/')
+  const after = await (await request.get(`${thread}/guests`, under('guests'))).json()
+  expect(after.at(-1)).toEqual({ id, opened: false, since: 0, left: 1800 })
+
+  expect((await request.delete(`${api}/guests/${id}`, under('guests'))).status()).toBe(204)
+  expect((await request.delete(`${api}/guests/${id}`, under('guests'))).status()).toBe(404)
+  expect(await (await request.get(`${thread}/guests`, under('guests'))).json()).toHaveLength(2)
+})
