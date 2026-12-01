@@ -174,6 +174,9 @@ tab is to be on par with [T3 Code](https://github.com/pingdotgg/t3code), and its
 copied rather than rewritten. Both use React, Base UI, Tailwind 4 and TanStack Router. T3 Code is MIT:
 attribute each copied file as [ADR-0026](docs/adr/0026-the-chat-is-a-stream-json-bridge-in-the-daemon.md)
 decision 5 says.
+**The Chat looks and reads like Claude Code on the web** (owner, 2026-12-01, Y-856): plain prose for
+Claude, a compact bubble for the owner, tool calls as quiet lines in one timeline, no labels and no
+empty space. T3 Code stays the source of the components; claude.ai/code is the reference for the look.
 
 **The coding loop adapts T3 Code too, for the owner's own use.** Owner's instruction, 2026-10-19:
 Yantra is where the owner works from an issue to a merged PR ([M16](docs/plans/m16-the-coding-loop.md)).
