@@ -35,6 +35,7 @@ mod chat;
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod contract;
+mod delegation;
 mod dictate;
 mod events;
 mod github;
@@ -251,6 +252,7 @@ fn app<I: Inventory + Clone + Send + Sync + 'static>(
                 .merge(layout::router(authoriser.clone()))
                 .merge(carry::router(authoriser.clone(), fleet.carry.clone()))
                 .merge(guest::router(authoriser.clone(), fleet.clone()))
+                .merge(delegation::router(authoriser.clone(), fleet.clone()))
                 .merge(mic::router(authoriser.clone()))
                 .merge(dictate::router(authoriser.clone()))
                 .layer(axum::middleware::from_fn_with_state(
@@ -389,6 +391,10 @@ async fn serve<I: Inventory + Clone + Send + Sync + 'static>(inventory: &I) -> R
         closing.send_replace(true);
     });
     let closing = fleet.closing.subscribe();
+    tokio::spawn(end_delegations(
+        fleet.clone(),
+        authoriser.passkeys().clone(),
+    ));
     let app = app(fleet, authoriser, dashboard(web::from_env())?);
 
     let mut servers = tokio::task::JoinSet::new();
@@ -480,6 +486,17 @@ async fn listen_on<I: Inventory>(inventory: &I) -> Result<Vec<SocketAddr>, Error
         .into_iter()
         .map(|address| SocketAddr::new(address, PORT))
         .collect())
+}
+
+/// Finds each delegation that ended by date, once a minute (ADR-0049
+/// decision 5). The row leaves the file with its one push, so a restart
+/// pushes no second time.
+async fn end_delegations(fleet: heartbeat::Fleet, passkeys: passkey::Passkeys) {
+    let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+    loop {
+        every.tick().await;
+        delegation::sweep(&fleet, &passkeys);
+    }
 }
 
 /// The chat registry, whose waits go to the installed dashboards and to the

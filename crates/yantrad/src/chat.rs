@@ -2127,24 +2127,25 @@ impl Registry {
         true
     }
 
-    /// Whether a turn runs, starts, keeps its checkpoint or waits in thread `id`.
-    fn turning(&self, id: &str) -> bool {
+    /// Whether a turn runs, starts, keeps its checkpoint or waits in thread
+    /// `thread` of `workspace`. Read from memory.
+    pub(crate) fn turning(&self, workspace: &str, thread: &str) -> bool {
+        let id = format!("chat/{workspace}/{thread}");
         let held = self.lock();
-        held.claimed.contains(id)
-            || held.next.contains_key(id)
-            || held.lives.get(id).is_some_and(|live| live.unsettled())
+        held.claimed.contains(&id)
+            || held.next.contains_key(&id)
+            || held.lives.get(&id).is_some_and(|live| live.unsettled())
     }
 
     /// Resolves once no turn runs or waits in thread `thread` of `workspace`.
     /// It looks twice, [`SETTLE`] apart, because a queued turn's keeper
     /// starts a moment after the last one ends. It reads memory only.
     pub(crate) async fn idle(&self, workspace: &str, thread: &str) {
-        let id = format!("chat/{workspace}/{thread}");
         let mut changed = self.changed();
         loop {
-            if !self.turning(&id) {
+            if !self.turning(workspace, thread) {
                 tokio::time::sleep(SETTLE).await;
-                if !self.turning(&id) {
+                if !self.turning(workspace, thread) {
                     return;
                 }
             }

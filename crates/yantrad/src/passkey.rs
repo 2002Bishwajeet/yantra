@@ -1415,7 +1415,9 @@ async fn removed<I: Inventory + Clone + Send + Sync + 'static>(
         return Err(not_found(format!("no passkey is named {name}")));
     };
     tracing::info!("removed the passkey {name}, its sessions and its delegations");
-    drop(delegates);
+    for account in delegates {
+        crate::delegation::revoked(&state.fleet, &account).await;
+    }
     let mine = this.is_some_and(|session| session.passkey == name);
     Ok(gone(mine))
 }

@@ -203,6 +203,51 @@ impl<I: Inventory> Authoriser<I> {
         }
     }
 
+    /// The uid of the hub account `name` when it may hold a delegation
+    /// (ADR-0049 decision 2): it exists, and it is not root, the daemon's own
+    /// account, the proxy account or a member of the `yantra` group. Each of
+    /// those holds more than a delegation lends. It reads the account files,
+    /// so it runs on a blocking thread (I-13).
+    pub(crate) fn delegable(&self, name: &str) -> Result<u32, Refused> {
+        let excluded = |why: &str| Refused::Verb {
+            status: StatusCode::BAD_REQUEST,
+            said: format!("the account {name} takes no delegation: {why}"),
+        };
+        let user = User::from_name(name)
+            .ok()
+            .flatten()
+            .ok_or_else(|| Refused::Verb {
+                status: StatusCode::NOT_FOUND,
+                said: format!("this hub has no account {name}"),
+            })?;
+        let uid = user.uid.as_raw();
+        if uid == 0 {
+            return Err(excluded("root holds every right on this hub"));
+        }
+        if uid == self.me {
+            return Err(excluded(
+                "it is the daemon's own account, which is this machine's owner",
+            ));
+        }
+        if Some(uid) == self.proxy {
+            return Err(excluded(
+                "it is the proxy account, whose requests come from other machines",
+            ));
+        }
+        // ADR-0049 also excludes an account that an ADR-0040 grant names. No
+        // such grant exists until Y-693, so there is nothing to check.
+        match account(uid) {
+            Hop::Other(..) => Ok(uid),
+            Hop::Owner => Err(excluded(
+                "it is a member of the yantra group, which is this machine's owner",
+            )),
+            _ => Err(Refused::Verb {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                said: format!("the account {name} could not be looked up"),
+            }),
+        }
+    }
+
     /// The peer is a proxy, so its caller is another machine.
     pub(crate) fn is_proxy(&self, peer: &Peer) -> bool {
         matches!(*peer, Peer::Unix(Some(uid)) if uid == 0 || Some(uid) == self.proxy)
@@ -781,10 +826,16 @@ async fn passes<I: Inventory>(
         Who::Agent { .. } if !agent_may(method, path) => Err(Refused::AgentScope),
         // Denied by default: a new route is closed to a delegate until
         // `delegate_may` names it. No upgrade is on that list.
-        Who::Delegate { .. }
+        Who::Delegate { delegation, .. }
             if !delegate_may(method, path)
                 || headers.contains_key(axum::http::header::UPGRADE) =>
         {
+            gate.fleet.delegations.refuse(
+                &delegation.account,
+                &format!("{method} {path}"),
+                StatusCode::FORBIDDEN,
+                "outside the delegated routes",
+            );
             Err(Refused::DelegateScope)
         }
         Who::Owner(..) | Who::Reader(_) | Who::Agent { .. } | Who::Delegate { .. } => Ok(()),
@@ -2565,11 +2616,17 @@ async fn live_threads(
         store.list(name).await
     };
     match kept.await {
-        Ok(rows) => threads.extend(
-            rows.into_iter()
-                .filter(|row| row.status == Status::Gone)
-                .map(|row| Thread::stored(row, None)),
-        ),
+        Ok(rows) => {
+            for thread in &mut threads {
+                let row = rows.iter().find(|row| row.id == thread.id);
+                thread.opened_by = row.and_then(|row| row.opened_by.clone());
+            }
+            threads.extend(
+                rows.into_iter()
+                    .filter(|row| row.status == Status::Gone)
+                    .map(|row| Thread::stored(row, None)),
+            );
+        }
         Err(error) => tracing::warn!("threads {name}: the store was not kept: {}", chain(&error)),
     }
     threads
@@ -2785,7 +2842,7 @@ async fn thread_new<I: Inventory + Clone + Send + Sync + 'static>(
 
 /// [`crate::bind::created`] for the thread `opened` names. The thread is made
 /// by now, so a workspace or a machine that cannot be read leaves it unbound.
-async fn bind_new(store: &Store, name: &str, opened: &thread::Opened) {
+pub(crate) async fn bind_new(store: &Store, name: &str, opened: &thread::Opened) {
     let reached = workspace::load(name).ok().and_then(|workspace| {
         let ssh = ssh::Ssh::new(ssh::machine_at(&workspace.machine)?).ok()?;
         Some((workspace, ssh))
@@ -2925,7 +2982,7 @@ async fn thread_terminal<I: Inventory + Clone + Send + Sync + 'static>(
 
 /// No wildcard, per Y-135. A machine that could not be asked is `503`, as in
 /// [`from_logs`]; a GitHub that refused or could not be reached is `502`.
-fn from_thread(error: &thread::Failed) -> StatusCode {
+pub(crate) fn from_thread(error: &thread::Failed) -> StatusCode {
     match error {
         thread::Failed::Workspace(workspace) => from_workspace(workspace),
         thread::Failed::Thread(thread) => crate::tasks::from_delegate(thread),
@@ -3632,6 +3689,9 @@ struct Thread {
     presence: &'static str,
     /// Unix milliseconds the machine last answered.
     seen: Option<u64>,
+    /// The hub account whose delegation opened the thread (ADR-0049 decision
+    /// 11), or null for a thread the owner opened.
+    opened_by: Option<String>,
 }
 
 impl Thread {
@@ -3649,6 +3709,7 @@ impl Thread {
             pr: ThreadPr::of(thread.pr),
             presence: "here",
             seen: seen.and_then(|at| u64::try_from(at).ok()),
+            opened_by: None,
         }
     }
 
@@ -3673,6 +3734,7 @@ impl Thread {
             },
             presence,
             seen: row.seen.and_then(|at| u64::try_from(at).ok()),
+            opened_by: row.opened_by,
         }
     }
 }
@@ -5415,6 +5477,35 @@ mod tests {
         upgrade.insert(axum::http::header::UPGRADE, "websocket".parse().expect("ASCII"));
         let refused = through(Method::GET, "/delegated", upgrade).await;
         assert!(matches!(refused, Err(Refused::DelegateScope)), "{refused:?}");
+    }
+
+    /// ADR-0049 decision 2: an account that holds more than a delegation
+    /// lends takes none. The `yantra` group's case is `classify`'s.
+    #[test]
+    fn root_the_daemons_account_and_the_proxy_account_take_no_delegation() {
+        let (name, uid) = nobody();
+        let me = User::from_uid(nix::unistd::geteuid())
+            .ok()
+            .flatten()
+            .expect("this account has a name")
+            .name;
+        let authoriser = on_this_machine(mine(1));
+        let status = |authoriser: &Authoriser<Fake>, account: &str| {
+            match authoriser.delegable(account) {
+                Ok(_) => None,
+                Err(refused) => Some(refused.into_response().status()),
+            }
+        };
+
+        assert_eq!(authoriser.delegable(&name).ok(), Some(uid));
+        assert_eq!(status(&authoriser, "root"), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(status(&authoriser, &me), Some(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            status(&authoriser, "no-such-account-here"),
+            Some(StatusCode::NOT_FOUND)
+        );
+        let proxied = authoriser.proxied_by(Some(uid));
+        assert_eq!(status(&proxied, &name), Some(StatusCode::BAD_REQUEST));
     }
 
     #[test]

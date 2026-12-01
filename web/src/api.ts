@@ -605,6 +605,9 @@ export type Thread = {
   presence: 'here' | 'offline' | 'gone'
   /** Unix milliseconds the machine last answered; null when it never has. */
   seen: number | null
+  /** The hub account whose delegation opened the thread (ADR-0049 decision 11);
+   *  null for a thread the owner opened. */
+  openedBy: string | null
 }
 
 /** One entry of `GET /api/machines/{m}/threads` (ADR-0046 decision 1.7): `workspace` is null for a home thread. */
@@ -897,3 +900,54 @@ export type GuestJoin = { code: string }
 /** `GET /api/guest/visit` (decision 4): all a guest reads of the thread
  *  besides its timeline. No title is a thread that has none yet. */
 export type GuestVisit = { title: string | null }
+
+/** One workspace a delegation names, with the machine and the GitHub
+ *  repository it had at approval
+ *  ([ADR-0049](../../docs/adr/0049-the-owner-delegates-chat-threads-to-a-hub-account.md)
+ *  decision 6). */
+export type DelegationWorkspace = { name: string; machine: string; repo: string }
+
+/** The mode a delegated turn runs in, by the wire name of the Chat's mode. */
+export type DelegationMode = 'supervised' | 'auto-accept-edits' | 'auto' | 'full-access'
+
+/** What the Delegations sheet sends to `POST /api/delegations/approve/start`,
+ *  and again at the finish, so the passkey tap approves what the sheet showed
+ *  (decision 3). Other days are a 400. */
+export type DelegationTerms = {
+  account: string
+  workspaces: string[]
+  days: 1 | 7 | 30
+  mode: DelegationMode
+}
+
+/** One accepted prompt or stop of a delegate (decision 12). It holds the
+ *  prompt's length and SHA-256 and never its text. `at` is Unix seconds. */
+export type DelegationUse = {
+  at: number
+  action: 'start' | 'steer' | 'stop'
+  workspace: string
+  thread: string
+  promptBytes: number
+  promptSha256: string
+}
+
+/** One refused call of a delegate. `action` is the action, or the method and
+ *  path of a route outside the delegation. */
+export type DelegationRefusal = { at: number; action: string; status: number; said: string }
+
+/** One delegation, as `GET /api/delegations` lists it. Times are Unix
+ *  seconds. `uses` and `refused` are from the daemon's memory, newest first. */
+export type Delegation = {
+  account: string
+  passkey: string
+  made: number
+  ends: number
+  mode: DelegationMode
+  workspaces: DelegationWorkspace[]
+  uses: DelegationUse[]
+  refused: DelegationRefusal[]
+}
+
+/** `GET /api/delegations`. `hub` is this hub's machine name, null until the
+ *  daemon has read the tailnet. */
+export type Delegations = { hub: string | null; delegations: Delegation[] }
