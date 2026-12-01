@@ -5443,6 +5443,7 @@ async fn start_in<M: Machine>(
         effort: None,
         context: None,
         room: false,
+        guest: false,
     };
     let started = async {
         // As in `begin`: a turn with no checkpoint before it could not be reverted.
@@ -5505,6 +5506,7 @@ async fn steer_in<M: Machine>(
         effort: None,
         context: None,
         room: false,
+        guest: false,
     };
     let here = Here {
         place,
