@@ -282,7 +282,8 @@ test.describe('the session screen, chat first', () => {
     await keyboardWalk(page, 12)
   })
 
-  test('the thread starts at the same edge as the header and the composer', async ({ page }) => {
+  test('the thread starts at the same edge as the header and the composer', async ({ page, size }) => {
+    test.skip(size === 'phone', 'the phone title sits after the back button in the app bar')
     await turn(page)
     const left = async (selector: string) => (await page.locator(selector).first().boundingBox())!.x
     const thread = await left('.chat__turns')
