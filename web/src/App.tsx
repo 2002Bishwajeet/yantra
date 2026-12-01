@@ -1,9 +1,11 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { createBrowserHistory, RouterProvider } from '@tanstack/react-router'
+import { ErrorBoundary } from 'react-error-boundary'
 import { makeQueryClient } from '@/api/client'
 import { followPush } from '@/api/push'
 import { useSignedOut } from '@/api/signedIn'
+import { GuestFailed } from '@/multiplayer/GuestFailed'
 import { type AppRouter, getRouter } from '@/router'
 
 /** The page is the router's — `Shell` in `shell/` is the chrome and the
@@ -13,7 +15,15 @@ import { type AppRouter, getRouter } from '@/router'
  *  thing, so it is made the same way, and the router carries it as context so
  *  a loader can warm a read. */
 const SignIn = lazy(() => import('@/screens/sign-in/SignIn').then((module) => ({ default: module.SignIn })))
-const Guest = lazy(() => import('@/multiplayer/Guest').then((module) => ({ default: module.Guest })))
+class ChunkError extends Error {}
+const Guest = lazy(() =>
+  import('@/multiplayer/Guest').then(
+    (module) => ({ default: module.Guest }),
+    (cause: unknown) => {
+      throw new ChunkError('the guest page did not load', { cause })
+    },
+  ),
+)
 
 /** The code of a guest link, `/join/<code>` (ADR-0048 decision 1). */
 function guestCode(path: string): string | null {
@@ -45,8 +55,11 @@ export default function App({ router }: { router?: AppRouter }) {
   const [code] = useState(() => guestCode(location.pathname))
   if (code === null) return <Owner router={router} />
   return (
-    <Suspense fallback={null}>
-      <Guest code={code} />
-    </Suspense>
+    // The kit's boundary asks the router and Query, and a guest has neither.
+    <ErrorBoundary fallbackRender={({ error }) => <GuestFailed kind={error instanceof ChunkError ? 'chunk' : 'broke'} />}>
+      <Suspense fallback={null}>
+        <Guest code={code} />
+      </Suspense>
+    </ErrorBoundary>
   )
 }

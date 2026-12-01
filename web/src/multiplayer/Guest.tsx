@@ -1,12 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { CircleQuestionMark, DoorClosed, Eye, Link2Off, type LucideIcon, Users, UserX, WifiOff } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { CircleQuestionMark, DoorClosed, Eye, Link2Off, Users, UserX, WifiOff } from 'lucide-react'
 import { LABEL, type RequestOpened, type RequestType } from '@/api/thread'
 import { Button } from '@/m3/button/Button'
 import { Card } from '@/m3/card/Card'
 import { Disclosure } from '@/m3/disclosure/Disclosure'
 import { EmptyState } from '@/m3/empty-state/EmptyState'
 import { LiveRegion } from '@/m3/live/Live'
-import { announce } from '@/m3/live/live'
 import { State, type MarkState } from '@/m3/mark/Mark'
 import { Eyebrow, Mono, Num, Text } from '@/m3/text/Text'
 import { Said } from '@/screens/session/Said'
@@ -14,12 +13,11 @@ import type { Timeline, TurnDiff } from '@/screens/session/timeline'
 import { filesOf } from '@/screens/session/turnDiff.logic'
 import { WorkLog } from '@/screens/session/WorkLog'
 import { workRows } from '@/screens/session/workLog.logic'
+import { type Gate, GateScreen } from './Gate'
 import { type Trouble, useWatch } from './useWatch'
 import { enter, VisitError, type VisitErrorKind } from './visit'
 import '@/screens/session/Session.css'
 import './Guest.css'
-
-type Gate = { icon: LucideIcon; title: string; why: string; again?: true }
 
 /** One screen for each way a visit does not start, or stops. */
 const GATES: Record<VisitErrorKind, Gate> = {
@@ -56,28 +54,6 @@ const GATES: Record<VisitErrorKind, Gate> = {
     title: 'The visit ended',
     why: 'A visit ends when the owner ends it, at its time limit, or 5 minutes after this page closes. Ask the owner for a new link to come back.',
   },
-}
-
-function GateScreen(props: { gate: Gate; busy?: boolean; action?: ReactNode }) {
-  const { gate, busy, action } = props
-  const Icon = gate.icon
-  const words = `${gate.title}. ${gate.why}`
-  useEffect(() => announce(words), [words])
-  return (
-    <main aria-busy={busy || undefined} className="guest-gate">
-      <div className="guest-gate__card">
-        <span aria-hidden="true" className="guest-gate__mark">
-          <Icon />
-        </span>
-        <Eyebrow>Yantra guest link</Eyebrow>
-        <h1 className="guest-gate__title">{gate.title}</h1>
-        <Text className="guest-gate__why" render={<p />} scale="body-medium" tone="variant">
-          {gate.why}
-        </Text>
-        {action ? <div className="guest-gate__actions">{action}</div> : null}
-      </div>
-    </main>
-  )
 }
 
 const JOINING: Gate = { icon: Eye, title: 'Opening the session', why: 'This takes a moment.' }
